@@ -73,6 +73,16 @@ struct Tally {
     ms_pipelines: usize,
     /// Programs whose code was replaced by our own (`shader_replace`).
     replaced: usize,
+    /// Emitted programs' DXIL bytes (the translation's, before a replacement).
+    dxil_bytes: usize,
+    /// Table constant views: those the emitted programs read, those read at an offset the
+    /// code computes, and those read through a root SRV of their own
+    /// (`emit::HostShader::direct_constants`) in how many programs; then of the views found
+    /// readable so, those read otherwise after all, past a shader's root SRV slots and past
+    /// its root signature dwords (`emit::direct_lowered`).
+    constant_views: [usize; 2],
+    direct: [usize; 2],
+    direct_lost: [usize; 3],
     /// Pixel programs emitted whose killed lanes go on with their quad, their kills (a quad
     /// without a live lane leaves there; every lane goes on), and those translated with
     /// killed lanes leaving at the kill, as before (`structure::without_live_quads`).
@@ -105,6 +115,16 @@ impl Tally {
     }
 
     fn merge(&mut self, other: Tally) {
+        self.dxil_bytes += other.dxil_bytes;
+        for (a, b) in self.constant_views.iter_mut().zip(other.constant_views) {
+            *a += b;
+        }
+        for (a, b) in self.direct.iter_mut().zip(other.direct) {
+            *a += b;
+        }
+        for (a, b) in self.direct_lost.iter_mut().zip(other.direct_lost) {
+            *a += b;
+        }
         self.containers += other.containers;
         self.duplicates += other.duplicates;
         self.programs += other.programs;
@@ -200,15 +220,16 @@ impl VertexStubs {
 
 fn check_pipeline(
     (h, stub_ps): &(Host, emit::HostShader),
+    hash: &str,
     shader: &emit::HostShader,
     stubs: &mut VertexStubs,
 ) -> Result<(), String> {
-    match shader.stage {
+    larp_gpu::pipeline::with_offline_shader(hash, shader.stage, || match shader.stage {
         HwStage::Vs => h.pipeline(shader, stub_ps).map(drop),
         HwStage::Cs => h.compute_pipeline(shader).map(drop),
         HwStage::Ms => h.mesh_pipeline(shader, stub_ps).map(drop),
         _ => h.pipeline(stubs.vertex(shader)?.as_ref(), shader).map(drop),
-    }
+    })
 }
 
 pub fn run(
@@ -231,6 +252,11 @@ pub fn run(
         s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
     });
     larp_shader::emit::set_host_nvidia(nvidia);
+    if nvidia && !pipelines && std::env::var("LARP_AUTO_LANE_PAIRS").as_deref() == Ok("1") {
+        emit::enable_auto_lane_pairs(false, true, 32, |hash, _, before, after| {
+            eprintln!("ridge paired {hash:016x} {before} {after}");
+        });
+    }
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
@@ -272,8 +298,9 @@ pub fn run(
                 };
                 let mut checks = Checks {
                     validator: validate
-                        .then(|| Validator::load(dll.as_deref()).ok())
-                        .flatten(),
+                        .then(|| Validator::load(dll.as_deref()))
+                        .transpose()
+                        .map_err(anyhow::Error::msg)?,
                     host: device,
                     stubs: VertexStubs::default(),
                 };
@@ -281,7 +308,8 @@ pub fn run(
                     translate(job, entry.path(), &seen, &mut t, &mut checks);
                 }
                 lock(&total).merge(t);
-            });
+                Ok(())
+            })?;
         }
     }
     let t = total.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -344,6 +372,20 @@ pub fn run(
          LDS accesses: {} meetings made, {} left out where no LDS write lies since they met (listed with --list)",
         t.lds_split, t.lds_meetings[0], t.lds_meetings[1]
     );
+    println!(
+        "constants    {} table constant views read by emitted programs ({} at offsets the code computes): {} through \
+         root SRVs of their own in {} programs; of those found readable so, {} read otherwise after all, {} past a \
+         shader's slots, {} past its root signature dwords",
+        t.constant_views[0],
+        t.constant_views[1],
+        t.direct[0],
+        t.direct[1],
+        t.direct_lost[0],
+        t.direct_lost[1],
+        t.direct_lost[2]
+    );
+    println!("ridge mesh folds {}", emit::ridge_folds());
+    println!("DXIL         {} bytes emitted", t.dxil_bytes);
     let [_, refused, untranslated] = shader_replace::counts();
     println!(
         "replaced     {} programs by our own code; {refused} replacements refused, {untranslated} for programs that do not translate",
@@ -519,10 +561,36 @@ fn translate_program(
             if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                 let label = || format!("{} {:?}", example(), p.stage);
                 *counter(t, p.stage, 0) += 1;
-                match emit::emit(container, p, &program, &s, &i, &r) {
+                // As the layer does: a program with a replacement reads its tables' constant
+                // views as the replacement's code does, through the lists.
+                let listed = shader_replace::stage_name(p.stage).is_some_and(|stage| shader_replace::has(hash, stage));
+                let made = if listed {
+                    emit::with_lists(|| emit::emit(container, p, &program, &s, &i, &r))
+                } else {
+                    emit::emit(container, p, &program, &s, &i, &r)
+                };
+                match made {
                     Ok(mut shader) => {
                         *counter(t, p.stage, 1) += 1;
                         emitted = true;
+                        t.dxil_bytes += shader.dxil.len();
+                        t.constant_views[0] += shader.constant_reads.len();
+                        t.constant_views[1] += shader.constant_reads.iter().filter(|r| r.3 > 0).count();
+                        t.direct[0] += shader.direct_constants.len();
+                        t.direct[1] += usize::from(!shader.direct_constants.is_empty());
+                        let [_, clashed, slots, budget] = emit::direct_lowered();
+                        for (n, lost) in t.direct_lost.iter_mut().zip([clashed, slots, budget]) {
+                            *n += lost as usize;
+                        }
+                        if t.list && !shader.direct_constants.is_empty() {
+                            t.lines.push(format!(
+                                "{} {:?}  {} of {} table constant views through root SRVs of their own",
+                                example(),
+                                p.stage,
+                                shader.direct_constants.len(),
+                                shader.constant_reads.len()
+                            ));
+                        }
                         // Kills whose killed lanes go on with their quad.
                         let [by_quad, on] = emit::live_quads_lowered();
                         if by_quad + on > 0 {
@@ -635,7 +703,7 @@ fn check(
     if let Some(device) = checks.host
         && !larp_gpu::pipeline::left_out_on_amd(hash)
     {
-        match check_pipeline(device, &shader, &mut checks.stubs) {
+        match check_pipeline(device, hash, &shader, &mut checks.stubs) {
             Ok(()) => {
                 *counter(t, shader.stage, 3) += 1;
                 if t.list {
@@ -874,10 +942,16 @@ fn open_host<H>(pipelines: bool, make: impl FnOnce() -> Result<H, String>) -> Re
 }
 
 /// Runs `work` on `threads` threads at once, each given the one `host`.
-fn pool<H: Sync>(threads: usize, host: Option<&H>, work: impl Fn(Option<&H>) + Sync) {
+fn pool<H: Sync>(threads: usize, host: Option<&H>, work: impl Fn(Option<&H>) -> Result<()> + Sync) -> Result<()> {
+    let failure = std::sync::OnceLock::new();
     std::thread::scope(|scope| {
-        spawn_workers(scope, threads, || work(host)).expect("spawn shader worker");
-    });
+        spawn_workers(scope, threads, || {
+            if let Err(error) = work(host) {
+                let _ = failure.set(error);
+            }
+        })
+    })?;
+    failure.into_inner().map_or(Ok(()), Err)
 }
 
 /// Fast preparation and translation-only jobs still translate shader cache misses.
@@ -950,7 +1024,8 @@ mod tests {
         for _ in 0..2 {
             pool(8, host.as_ref(), |h| {
                 lock(&seen).push(h.map(|d| (std::ptr::from_ref(d) as usize, d.0)));
-            });
+                Ok(())
+            }).unwrap();
         }
         assert_eq!(made.load(Ordering::Relaxed), 1, "one device for the whole run");
         let seen = seen.into_inner().unwrap();
@@ -969,7 +1044,21 @@ mod tests {
         pool::<Device>(3, None, |host| {
             assert!(host.is_none());
             calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }).unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn one_worker_failing_validator_initialization_fails_the_batch() {
+        let calls = AtomicUsize::new(0);
+        let result = pool::<Device>(3, None, |_| {
+            if calls.fetch_add(1, Ordering::Relaxed) == 1 {
+                anyhow::bail!("validator initialization failed");
+            }
+            Ok(())
         });
+        assert_eq!(result.unwrap_err().to_string(), "validator initialization failed");
         assert_eq!(calls.load(Ordering::Relaxed), 3);
     }
 
@@ -1001,7 +1090,8 @@ mod tests {
             // SAFETY: both output pointers refer to live, distinct pointer-sized integers.
             unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
             reserved.set(high - low).unwrap();
-        });
+            Ok(())
+        }).unwrap();
         assert_eq!(reserved.into_inner(), Some(12 << 20), "unexpected worker stack reservation");
     }
 

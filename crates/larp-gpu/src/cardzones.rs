@@ -98,6 +98,9 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::Interface;
 
+pub(crate) mod ridge_time;
+pub(crate) use ridge_time::report as ridge_report;
+
 /// The mark at the start of a list ([`own`]): what the title records before
 /// its first draw or dispatch there (clears, copies, barriers).
 pub(crate) const START: &str = "list start, before a draw or dispatch";
@@ -128,13 +131,13 @@ fn on() -> bool {
 /// Whether a draw is marked by its pipeline and not by its targets.
 #[inline(always)]
 pub(crate) fn draws_by_pipeline() -> bool {
-    times()
+    times() || crate::ridge::enabled()
 }
 
 /// Marks a list keeps: one timestamp each and one at the close. By
 /// pipeline a list marks far more often than for the profiler's zones.
 fn limit() -> usize {
-    if times() { 4095 } else { 255 }
+    if times() { 4095 } else if crate::ridge::enabled() { 1023 } else { 255 }
 }
 
 /// Marks not taken since the last report because their list was full.
@@ -144,6 +147,63 @@ static FULL: AtomicU64 = AtomicU64::new(0);
 /// (The frame line's own count is of its last second only, and the line
 /// and the report come every five.)
 static FRAMES: AtomicU64 = AtomicU64::new(0);
+
+// One allocation for the run. Only dispatch policy changes. Pending copies,
+// stripe ownership and in-flight submission numbers survive every switch.
+static WINDOW: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+fn trial() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("LARP_GPU_TRIAL").as_deref() == Ok("1"))
+}
+
+fn mode(window: u64) -> u8 {
+    // All four combinations twice in reverse order, then rotate the order.
+    let index = (window % 8) as usize;
+    [0, 1, 3, 2, 2, 3, 1, 0][index] ^ ((window / 8) & 3) as u8
+}
+
+pub(crate) fn allow_direct() -> bool {
+    !trial() || mode(WINDOW.load(Ordering::Relaxed)) & 1 != 0
+}
+
+pub(crate) fn skip_echo() -> bool {
+    static SKIP: OnceLock<bool> = OnceLock::new();
+    if trial() {
+        mode(WINDOW.load(Ordering::Relaxed)) & 2 != 0
+    } else {
+        *SKIP.get_or_init(|| std::env::var("LARP_PASS_ECHO").as_deref() == Ok("0"))
+    }
+}
+
+pub(crate) fn sample(frames: f64, ms: f64, draws: f64, pass_ms: f64, views: f64, copies: f64) {
+    if trial() {
+        let window = WINDOW.load(Ordering::Relaxed);
+        let skipped = SKIPPED.swap(0, Ordering::Relaxed) as f64 / frames;
+        tracing::info!(
+            "GPU trial window={window} mode={} mapped={} frames={frames:.0} ms={ms:.3} draws={draws:.0} pass_ms={pass_ms:.3} views={views:.1} copies={copies:.1} skips={skipped:.1}",
+            mode(window), crate::heapfeed::mapped_feed()
+        );
+    }
+}
+
+pub(crate) fn advance() {
+    if trial() {
+        WINDOW.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn trial_balances_both_factors_and_time() {
+    for base in [0, 8, 16, 24] {
+        for variant in 0..4 {
+            let at: Vec<_> = (0..8).filter(|i| mode(base + i) == variant).collect();
+            assert_eq!(at.len(), 2);
+            assert_eq!(at[0] + at[1], 7);
+        }
+    }
+}
 
 /// At each frame presented.
 #[inline(always)]
@@ -188,6 +248,8 @@ struct Mark {
 #[derive(Default)]
 struct Marks {
     stamps: Option<Stamps>,
+    ridge: Option<(u64, u64)>,
+    truncated: bool,
     /// Mark `i` is at timestamp `i`.
     marks: Vec<Mark>,
     /// Whether this recording takes timestamps: a profiler was connected
@@ -207,6 +269,9 @@ unsafe impl Send for Marks {}
 /// A host list's marks.
 #[derive(Default)]
 pub(crate) struct OnList {
+    // Sample exactly once per recording, including when a frame ends mid-list.
+    // 0 undecided, 1 skipped, 2 sampled. Normal card timing uses 0.
+    ridge_state: AtomicU8,
     /// What the last mark was for (0: none since the reset).
     key: AtomicU64,
     marks: Mutex<Marks>,
@@ -219,12 +284,15 @@ impl OnList {
 
     /// For a list taken into use again.
     pub(crate) fn reset(&self) {
-        if !on() {
+        let sampled = crate::ridge::enabled() && self.ridge_state.swap(0, Ordering::Relaxed) == 2;
+        if !on() && !sampled {
             return;
         }
         self.key.store(0, Ordering::Relaxed);
         let mut m = self.marks();
         m.marks.clear();
+        m.ridge = None;
+        m.truncated = false;
         (m.on, m.closed, m.probed) = (false, 0, false);
     }
 }
@@ -270,13 +338,31 @@ fn stamps(count: u32) -> Option<Stamps> {
 /// phase of the title's.
 #[inline(always)]
 pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
-    if !on() {
+    let mut sample = None;
+    if crate::ridge::enabled() && !times() {
+        let state = &list.zones.ridge_state;
+        match state.load(Ordering::Relaxed) {
+            1 => return,
+            2 => {}
+            _ if !larp_tracy::connected() => {
+                let id = (crate::ridge::seq(), crate::ridge::frame_id());
+                if !crate::ridge::sample_gpu() || id != (crate::ridge::seq(), crate::ridge::frame_id()) {
+                    state.store(1, Ordering::Relaxed);
+                    return;
+                }
+                sample = Some(id);
+                state.store(2, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    } else if !on() {
         return;
     }
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
-        marked(&list.list, &list.zones, key, scope, name());
+        list.flush_pending_barriers();
+                marked(&list.list, &list.zones, key, scope, name(), sample);
     }
 }
 
@@ -286,6 +372,13 @@ pub(crate) fn own(list: &HostList, name: &'static str) {
     mark(list, name.as_ptr() as u64, || Cow::Borrowed(name));
 }
 
+static REPORT_HZ: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(crate) fn rt_batch(list: &HostList, name: String) {
+    // Zero cannot collide with mark's odd keys. Separate successive batches.
+    marked(&list.list, &list.zones, 0, SCOPE.get(), Cow::Owned(name), None);
+}
+
 /// A mark of `zones`, the marks of `list`, open.
 fn marked(
     list: &ID3D12GraphicsCommandList,
@@ -293,20 +386,29 @@ fn marked(
     key: u64,
     scope: Option<&'static str>,
     name: Cow<'static, str>,
+    sample: Option<(u64, u64)>,
 ) {
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
     if m.marks.is_empty() {
-        m.on = times() || larp_tracy::connected();
+        m.ridge = sample;
+        m.on = m.ridge.is_some() || times() || larp_tracy::connected();
         if m.on && m.stamps.is_none() {
             m.stamps = stamps(limit() as u32 + 2);
             m.on = m.stamps.is_some();
+            if !m.on && sample.is_some() {
+                ridge_time::missed();
+                zones.ridge_state.store(1, Ordering::Relaxed);
+                zones.key.store(0, Ordering::Relaxed);
+                m.ridge = None;
+            }
         }
     }
     if !m.on {
         return;
     }
     if m.marks.len() == limit() {
+        m.truncated = true;
         FULL.fetch_add(1, Ordering::Relaxed);
         return;
     }
@@ -321,7 +423,7 @@ fn marked(
 /// At the close of `list`, behind everything recorded into it: the last
 /// timestamp, and all of them into the list's buffer.
 pub(crate) fn close(list: &HostList) {
-    if !on() {
+    if !on() && list.zones.ridge_state.load(Ordering::Relaxed) != 2 {
         return;
     }
     close_on(&list.list, &list.zones);
@@ -425,7 +527,7 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
     (layer.list, layer.queue, layer.ahead, layer.prepended, layer.at) =
         (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, false, None);
     layer.sent = Sending::default();
-    marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name));
+    marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name), None);
     LAYERS.with(|l| l.borrow_mut().push(layer));
 }
 
@@ -656,7 +758,7 @@ fn row(queue: usize) -> Option<&'static larp_tracy::CardRow> {
 /// ran them: the list's zones, to the profiler. `sent`: how the list's
 /// submission was sent ([`sent_at`]).
 pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending) {
-    if !on() {
+    if !on() && list.zones.ridge_state.load(Ordering::Relaxed) != 2 {
         return;
     }
     landed_on(queue, &list.zones, sent);
@@ -664,13 +766,17 @@ pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending) {
 
 /// [`landed`] for a list whose marks are `zones`.
 fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
-    let m = zones.marks();
+    let mut m = zones.marks();
+    let ridge = m.ridge.take();
     let Some(stamps) = m.stamps.as_ref().filter(|_| m.closed == m.marks.len() + 1) else {
         return;
     };
     // SAFETY: the mapped buffer the list's run copied `closed` timestamps
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
+    if let Some((seq, frame)) = ridge {
+        ridge_time::landed(queue, seq, frame, &m.marks, t, m.truncated);
+    }
     if times() {
         sum(queue, &m.marks, t);
         // The list's end: its close, or behind the read-back a close that
@@ -731,9 +837,19 @@ fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
     let sums = sums.get_or_insert_with(Default::default);
     for (k, mark) in marks.iter().enumerate() {
         let ticks = t[k + 1].saturating_sub(t[k]);
-        let s = match sums.get_mut(mark.name.as_ref()) {
+        let name = if let Some((kind, detail)) = mark.name.split_once(" |rt| ") {
+            let hz = REPORT_HZ[queue].load(Ordering::Relaxed);
+            if hz != 0 && ticks >= hz / 250 {
+                tracing::info!("GPU long RT queue={queue} start={} end={} ms={:.3} {kind} {detail}",
+                    t[k], t[k + 1], ticks as f64 * 1000.0 / hz as f64);
+            }
+            kind
+        } else {
+            mark.name.as_ref()
+        };
+        let s = match sums.get_mut(name) {
             Some(s) => s,
-            None => sums.entry(mark.name.as_ref().to_owned()).or_default(),
+            None => sums.entry(name.to_owned()).or_default(),
         };
         s.stretches += 1;
         s.ticks += ticks;
@@ -874,6 +990,10 @@ pub(crate) fn report() {
         return;
     }
     let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
+    let (hits, queries) = crate::rt::size_counts();
+    crate::aniso::report();
+    let skips = if trial() { 0 } else { SKIPPED.swap(0, Ordering::Relaxed) };
+    tracing::info!("RT sizes cached={hits} queried={queries} descriptor_skips={skips} frames={frames:.0}");
     let mut all: Vec<(f64, f64, f64, String)> = Vec::new();
     let mut queues = [(0.0, 0); 2];
     // The draws again by the program of their last stage: one pixel
@@ -891,14 +1011,47 @@ pub(crate) fn report() {
             continue;
         };
         let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
+        REPORT_HZ[queue].store(hz, Ordering::Relaxed);
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
         let tag = ["", " (compute queue)"][queue];
+        // Partition the original marks before adding overlapping gap summaries
+        // and before the top-40 cutoff. Keep layer operations individually.
+        let mut work = std::collections::BTreeMap::<&str, (u64, u64)>::new();
         for (name, s) in &sums {
+            let key = if name.starts_with(DRAWS) || name == "draws" {
+                "draws"
+            } else if name.starts_with("layer:") {
+                name.as_str()
+            } else if name.starts_with("compute ") || name.contains("[compute ") {
+                if name.starts_with("Gather_Classified_") {
+                    "classified gather"
+                } else if name.starts_with("GatherRaymarched") {
+                    "raymarched gather"
+                } else if name.starts_with("FinalGather_") {
+                    "final gather"
+                } else {
+                    "other compute"
+                }
+            } else {
+                "other"
+            };
+            let entry = work.entry(key).or_default();
+            entry.0 += s.ticks;
+            entry.1 += s.stretches;
+            #[cfg(feature = "replay")]
+            if matches!(name.as_str(), "aa-A" | "aa-B" | "ab-A" | "ab-B") {
+                tracing::info!(arm = name.as_str(), queue, hz, ticks = s.ticks, samples = s.stretches, "live RCAS dispatch timing");
+            }
             if let Some(programs) = name.strip_prefix(DRAWS) {
                 let last = programs.rsplit(" + ").next().unwrap_or(programs);
                 *last_stage.entry(last.to_owned()).or_default() += ms(s.ticks) / frames;
             }
         }
+        let breakdown = work.iter().map(|(key, &(ticks, count))| {
+            format!("{key} {:.4} ({:.2})", ms(ticks) / frames, count as f64 / frames)
+        }).collect::<Vec<_>>().join("; ");
+        tracing::info!("GPU work on {} over {frames:.0} frames, ms/frame (marks/frame): {breakdown}",
+            ["graphics", "compute"][queue]);
         all.extend(
             sums.into_iter()
                 .map(|(name, s)| (ms(s.ticks) / frames, s.stretches as f64 / frames, ms(s.longest), format!("{name}{tag}"))),
@@ -1013,7 +1166,7 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
             .collect()
     });
     match names.get(hash) {
-        Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
+        Some(name) if times() || crate::ridge::enabled() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),
         None => Cow::Owned(format!("{stage} {hash}")),
     }

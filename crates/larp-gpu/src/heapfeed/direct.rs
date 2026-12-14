@@ -59,6 +59,12 @@ use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Orderin
 /// size from address 0.
 const SPAN: usize = 64 << 10;
 
+/// A bridged gap must not contain a whole stripe unmarked by its endpoints.
+/// Otherwise an in-place write could race a later upload of that stripe.
+pub(super) fn bounded_gap(gap: u64) -> u64 {
+    gap.min(SPAN as u64 - 1)
+}
+
 /// `LARP_HEAP_DIRECT=1` (opt-in, default off): whether the fed heap is requested
 /// in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`). Hosts without GPU
 /// upload heaps fall back to the copy queue regardless. Read once.
@@ -196,6 +202,7 @@ static WRITE_ORDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Raised at each cut, under the feed's lock; writes in place decided under
 /// it are counted in [`WRITING`] by its parity until their bytes are written.
 static EPOCH: AtomicU64 = AtomicU64::new(0);
+static PARKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static WRITING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Writes in place and bytes; announcements queued instead because of a
@@ -294,7 +301,14 @@ pub(super) fn written(epoch: u64, n: usize) {
     };
     #[cfg(not(target_arch = "x86_64"))]
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-    WRITING[(epoch & 1) as usize].fetch_sub(n as u64, Release);
+    let slot = (epoch & 1) as usize;
+    let writing = &WRITING[slot];
+    use std::sync::atomic::Ordering::SeqCst;
+    // Register before rechecking the counter. The last writer either sees a
+    // registered reader or its decrement precedes that reader's recheck.
+    if writing.fetch_sub(n as u64, SeqCst) == n as u64 && PARKED[slot].load(SeqCst) != 0 {
+        crate::fence::wake_address(writing.as_ptr().cast());
+    }
 }
 
 /// Submission `number` is past its last take of the feed's copies, under the
@@ -338,9 +352,8 @@ pub(super) fn write_order() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// Waits until the writes in place of `epoch` (decided before its cut) have
-/// their bytes in the card buffer: a short spin, then yields, then 1 ms sleep
-/// backoff to avoid Windows priority-inversion starvation. The feed's lock is
-/// not held.
+/// their bytes in the card buffer. Spin briefly, then park on the outstanding
+/// count. The feed lock is not held. The timeout covers missing OS support.
 pub(super) fn wait_written(epoch: u64) {
     let writing = &WRITING[(epoch & 1) as usize];
     for _ in 0..2_000 {
@@ -349,15 +362,19 @@ pub(super) fn wait_written(epoch: u64) {
         }
         std::hint::spin_loop();
     }
-    let mut yields = 0u32;
-    while writing.load(Acquire) != 0 {
-        if yields < 256 {
-            yields += 1;
-            std::thread::yield_now();
-        } else {
-            std::thread::sleep(std::time::Duration::from_millis(1));
+    use std::sync::atomic::Ordering::SeqCst;
+    let parked = &PARKED[(epoch & 1) as usize];
+    parked.fetch_add(1, SeqCst);
+    loop {
+        let remaining = writing.load(SeqCst);
+        if remaining == 0 { break; }
+        // SAFETY: the atomic and the stack snapshot are live aligned u64s.
+        // If completion raced the wait, the unequal value prevents parking.
+        unsafe {
+            crate::fence::wait_on_address(writing.as_ptr().cast(), (&raw const remaining).cast(), 8, 1);
         }
     }
+    parked.fetch_sub(1, SeqCst);
 }
 
 /// The meter's line (`heapfeed::line`), when in use.
@@ -386,6 +403,22 @@ mod tests {
     use super::{Marks, PENDING, SPAN, Verdict, mapped_heap_allowed, may_write};
 
     #[test]
+    fn extending_a_staged_copy_marks_the_next_stripe_until_completion() {
+        let marks = Marks::new(2 * SPAN);
+        marks.sent([(0, (2 * SPAN) as u64)].into_iter(), 0);
+        let at = SPAN - 6;
+        let mut len = 5u64;
+        marks.queued(at, at + len as usize);
+        assert_eq!(marks.check(SPAN, SPAN + 1, 4, 4), Verdict::InPlace);
+        let offset = super::super::extend_staged(at as u64, &mut len, 16, (SPAN - 2) as u64, 3, |a, b| marks.queued(a, b));
+        assert_eq!((offset, len), (Some(4), 7));
+        assert_eq!(marks.check(SPAN, SPAN + 1, 4, 4), Verdict::CopyPending);
+        marks.sent([(at as u64, len)].into_iter(), 5);
+        assert_eq!(marks.check(SPAN, SPAN + 1, 4, 5), Verdict::CopyPending);
+        assert_eq!(marks.check(SPAN, SPAN + 1, 5, 5), Verdict::InPlace);
+    }
+
+    #[test]
     fn a_pending_copy_keeps_the_stripe_queued() {
         // Copy cut by submission 10; 9 finished: not yet run.
         assert!(!may_write(10, 0, 9, 9));
@@ -410,6 +443,26 @@ mod tests {
     fn untouched_stripes_are_written_in_place() {
         assert!(may_write(0, 0, 0, 0));
         assert!(may_write(3, 2, 5, 8));
+    }
+
+    #[test]
+    fn pending_snapshots_cover_bridges_and_survive_a_partial_drain() {
+        let m = Marks::new(4 * SPAN);
+        m.sent([(0, 4 * SPAN as u64)].into_iter(), 1);
+        let gap = super::bounded_gap(u64::MAX) as usize;
+        assert_eq!(gap, SPAN - 1);
+        m.queued(SPAN - 1, SPAN);
+        m.queued(SPAN + gap, SPAN + gap + 2);
+        for i in 0..3 {
+            assert_eq!(m.check(i * SPAN, i * SPAN + 1, 1, 1), Verdict::CopyPending);
+        }
+        assert_eq!(m.check(3 * SPAN, 4 * SPAN, 1, 1), Verdict::InPlace);
+        // Only the prefix fits in staging. Re-pin the outstanding suffix.
+        m.sent([((SPAN - 1) as u64, (gap + 2) as u64)].into_iter(), 2);
+        m.queued(2 * SPAN, 2 * SPAN + 1);
+        assert_eq!(m.check(2 * SPAN, 2 * SPAN + 1, 2, 2), Verdict::CopyPending);
+        m.sent([((2 * SPAN) as u64, 1)].into_iter(), 3);
+        assert_eq!(m.check(0, 4 * SPAN, 3, 3), Verdict::InPlace);
     }
 
     #[test]
