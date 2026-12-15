@@ -6530,6 +6530,7 @@ impl State {
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
+        self.publish_rr_camera(list, &p);
         inc_dispatched();
     }
 
@@ -6545,7 +6546,57 @@ impl State {
         let p = crate::pipeline::peek_host_pipeline(self.pipeline as This)?;
         let (targets, depth): (&[usize], _) =
             if compute { (&[], None) } else { (&self.targets, Some((self.depth, self.depth_state != DEPTH_READ))) };
-        crate::passrec::before(list, &p, what, || self.record_views(&p, compute), targets, depth)
+        crate::passrec::before(list, &p, what, || self.record_views(&p, compute), targets, depth, || {
+            let roots = self.roots_ref(compute);
+            let mut cbvs = Vec::new();
+            for stage in &p.stages {
+                for &(slot, _) in &stage.root_cbvs {
+                    if let Some(Root::View(addr, size)) = roots.get(usize::from(slot))
+                        && *addr != 0 && *size != 0
+                    {
+                        cbvs.push((slot, *addr, (*size).min(4096) as u32));
+                    }
+                }
+            }
+            let mut state = format!("pso={:#x} topology={} viewport={:?} scissor={:?} roots={:?}",
+                self.host_pipeline, self.topology, self.viewports, self.scissors, roots);
+            if compute {
+                for stage in &p.stages {
+                    let t = stage.translated();
+                    state.push_str(&format!(" threads={:?}", t.threads));
+                    if let Some((param, _)) = stage.user_data
+                        && let Some(bound) = self.sent.had[1].get(param as usize)
+                        && bound.kind == Arg::Constants as u8
+                    {
+                        // Includes host-generated words such as USER_GROUP_BASE.
+                        // u4/u5 below are source addresses, not necessarily
+                        // the table offsets the dispatch actually received.
+                        state.push_str(&format!(" bound={:?}", bound.words()));
+                    }
+                    for &(slot, k) in crate::passrec::replay_entries(&stage.shader.hash) {
+                        let Some(&Root::Table(base)) = roots.get(usize::from(slot)) else { continue };
+                        let Some(heap) = self.heap_of(base) else { continue };
+                        if k >= entries_in(heap, base) { continue; }
+                        let raw = crate::descriptor::record_words(base + u64::from(k) * 32);
+                        state.push_str(&format!(" record t{slot}+{k}={raw:?}"));
+                    }
+                    for u in &t.host.user_data {
+                        if !matches!(u.root, RootType::Other(_)) {
+                            let word = self.user_value(true, u.slot, u.root, u.dword);
+                            state.push_str(&format!(" u{}={:#x}", u.index, word));
+                        }
+                    }
+                    for u in t.used.iter().filter(|u| u.kind == ResourceType::Sampler && u.root == RootType::Table) {
+                        if let Some(Root::Table(base)) = roots.get(usize::from(u.slot))
+                            && let Some(addr) = base.checked_add(u64::from(u.table_offset_dwords) * 4)
+                        {
+                            state.push_str(&format!(" sampler{}+{}={:?}", u.slot, u.table_offset_dwords, crate::descriptor::view(addr)));
+                        }
+                    }
+                }
+            }
+            (state, cbvs)
+        })
     }
 
     /// The views the tables of `p`'s stages name, as the title's records
@@ -6569,6 +6620,24 @@ impl State {
                     .filter(|(_, n)| n.is_some())
                     .map(|(k, _)| k as u32)
                     .collect();
+                // Include constants promoted out of the ordinary list and
+                // half views. The dispatch may use these even when .named
+                // has no corresponding entry.
+                let replay = crate::passrec::replay_entries(&stage.shader.hash);
+                if !replay.is_empty() && let Some(heap) = self.heap_of(table) {
+                    let limit = entries_in(heap, table);
+                    entries.extend(table_plan.halves.iter().copied().filter(|&k| k < limit));
+                    entries.extend(table_plan.constant_reads.iter().map(|r| r.0 / 8).filter(|&k| k < limit));
+                    entries.extend(stage.plan.direct.iter().filter_map(|d|
+                        (d.table_param == table_plan.slot && d.entry < limit).then_some(d.entry)));
+                    // A manifest alone is not proof of a live resource. A
+                    // constant record is self-contained. For other entries
+                    // outside the actual plan, log only the raw words above.
+                    entries.extend(replay.iter().filter_map(|&(slot, k)|
+                        (slot == table_plan.slot && k < limit &&
+                         matches!(crate::descriptor::record_from_words(table_record(table, limit, k)),
+                            Some(DecodedRecord::Constant(..)))).then_some(k)));
+                }
                 for index in &table_plan.indexed {
                     let constant = self.user_value(compute, index.constant_slot, RootType::Constants, index.constant_dword);
                     entries.push(index.byte_offset.wrapping_add(constant << index.shift) / 32);
@@ -7430,6 +7499,26 @@ impl State {
         match view {
             View::Shader(r, _) | View::Unordered(r, ..) => Some(r),
             _ => None,
+        }
+    }
+
+    fn publish_rr_camera(&mut self, list: &HostList, p: &HostPipeline) {
+        if p.stages.iter().any(|s| s.shader.hash == "71883e40620a567a") && crate::rr::ready() && !list.compute {
+            let tag = self.probe_view_words(true, 1, 152, 96, 2);
+            let keys = [2, 6].map(|offset| self.resolve_table_resource(true, 1, offset * 8));
+            if crate::rr::motion::publish_phase(list, &tag, keys).is_some() {
+                self.after_foreign(list);
+            }
+            return;
+        }
+
+        if p.stages.iter().any(|s| s.shader.hash == "34992f2b65a789a5") && crate::rr::ready() {
+            let words = self.probe_view_words(true, 1, 160, 0, 120);
+            let keys = [(0, 66), (0, 94), (0, 117), (1, 2), (1, 6)]
+                .map(|(slot, offset)| self.resolve_table_resource(true, slot, offset * 8));
+            if crate::rr::motion::publish(list, &words, keys).is_some() {
+                self.after_foreign(list);
+            }
         }
     }
 
@@ -10739,6 +10828,11 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
+        #[cfg(feature = "diagnostics")]
+        if let Some(token) = recorded.as_ref().filter(|t| t.sun) {
+            crate::passrec::sun_arguments(list, token, bounded, at, u64::from(stride), u64::from(max),
+                counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at))));
+        }
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached on `self.last_sig`.
         // Check the final host PSO again after input setup and possible quad
@@ -10797,6 +10891,9 @@ impl State {
         self.cells_after(list, cells);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
+        if exec_kind == DISPATCH {
+            self.publish_rr_camera(list, &p);
+        }
         if kind == DISPATCH {
             inc_dispatched();
         } else {

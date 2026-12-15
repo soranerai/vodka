@@ -153,13 +153,13 @@ uint candidate_decision(uint _6495, uint _6598, uint _6677, float _6434, float _
     }
     else
     {
-        float _6639 = _625 * _6434;
-        float _6640 = _6639 + _3968;
-        float _6641 = _628 * _6434;
-        float _6642 = _6641 + _3965;
+        // Sites 2-5 trace from 4096 units behind the receiver. Keep the
+        // cancellation in a MAD so a fused backend need not round the long
+        // product before projecting a nearby hit onto the alpha texture.
+        float _6640 = mad(_625, _6434, _3968);
+        float _6642 = mad(_628, _6434, _3965);
         uint _6686 = min(asuint(asfloat(_39.Load<uint>((_3848 >> 2u) * 4 + 0))), 999999u);
-        float _6699 = _716 * _6434;
-        float _6700 = _6699 + _3971;
+        float _6700 = mad(_716, _6434, _3971);
         uint _6701 = ((_6677 >> 10u) & 8191u) * 68u;
         uint _6709 = min(asuint(asfloat(_39.Load<uint>((_3844 >> 2u) * 4 + 0))), 999999u);
         uint _6726 = ((asuint(asfloat(heap_srv_raw(_6709).Load<uint>(shifted(_6709, (min((_6701 + 60u), 2147483584u) >> 2u) * 4 + 0)))) >> 16u) + (1023u & _6677)) << 5u;

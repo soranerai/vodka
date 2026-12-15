@@ -23,6 +23,20 @@ $files = foreach ($entry in $manifest.PSObject.Properties) {
     }
     [pscustomobject]@{ Name = $name; Source = $source }
 }
+if ($Profile -eq 'Ridge') {
+    # Only the standard root layout belongs in shader-replace. The executable
+    # matches these exact bytes before selecting the private compact variant.
+    $name = '34992f2b65a789a5'
+    $source = Join-Path $PSScriptRoot "../ridge/compute2/$name.base.dxil"
+    $row = @(Import-Csv (Join-Path $PSScriptRoot '../ridge/compute2/inputs.csv') |
+        Where-Object { $_.Id -eq $name })
+    if ($row.Count -ne 1 -or $row[0].group -ne 'active' -or
+        (Get-FileHash -LiteralPath $source).Hash -ne $row[0].base_sha256 -or
+        $files.Name -contains "$name.compute.dxil") {
+        throw "Unexpected Ridge alpha resolve profile"
+    }
+    $files += [pscustomobject]@{ Name = "$name.compute.dxil"; Source = $source }
+}
 $dir = (New-Item -ItemType Directory -Path $Destination).FullName
 New-Item -ItemType Directory -Path (Join-Path $dir 'shader-replace/nvidia-od') -Force | Out-Null
 foreach ($file in $files) {

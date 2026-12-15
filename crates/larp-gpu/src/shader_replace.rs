@@ -1395,6 +1395,9 @@ fn local_pair(hash: &str, before: &[u8], after: &[u8]) -> Option<&'static [u8]> 
 // Only byte-identical Next inputs can opt into a variant. Keep the existing layout.
 #[rustfmt::skip]
 const ITER_VARIANTS: &[(&str, &str, bool, &[u8], &[u8])] = &[
+    // Keep the installed replacement as the identity check. The compact and
+    // CBV paths must start from the same corrected resolve as the fallback.
+    ("71883e40620a567a", "LARP_ITER_TEMPORAL", false, include_bytes!("../../../profiles/boost/shader-replace/71883e40620a567a.compute.dxil"), include_bytes!("../../../profiles/ridge/compute2/71883e40620a567a.base.dxil")),
     ("2dc364df5d3278b8", "LARP_ITER_GI", false, include_bytes!("../../../profiles/iteration/2dc364df5d3278b8.before.dxil"), include_bytes!("../../../profiles/iteration/2dc364df5d3278b8.dxil")),
     ("940c2635dc1312f4", "LARP_ITER_GI", false, include_bytes!("../../../profiles/iteration/940c2635dc1312f4.before.dxil"), include_bytes!("../../../profiles/iteration/940c2635dc1312f4.dxil")),
     ("34fb51b8a0312e82", "LARP_ITER_TEMPORAL", false, include_bytes!("../../../profiles/iteration/34fb51b8a0312e82.before.dxil"), include_bytes!("../../../profiles/iteration/34fb51b8a0312e82.dxil")),

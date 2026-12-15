@@ -14630,6 +14630,19 @@ impl HostList {
         self.deferred().copies_held.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize))
     }
 
+    /// An existing card copy only. Never allocate or refresh a title range
+    /// just to observe it. Ambiguous overlapping shadows are not evidence.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn ridge_held_constants(&self, address: u64, size: u64) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+        let held = self.deferred();
+        let mut matches = held.copies_held.values().filter(|s| {
+            s.offset_in(address).is_some() && s.left(address) >= size
+        });
+        let found = matches.next()?;
+        if matches.next().is_some() || !found.owned() { return None; }
+        Some(found.clone())
+    }
+
     /// Keeps `object` alive until the list is reset.
     pub(crate) fn keep(&self, object: &impl Interface) {
         let mut deferred = self.deferred();

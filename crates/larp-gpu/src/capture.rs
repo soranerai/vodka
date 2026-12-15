@@ -250,6 +250,8 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
 
 /// Whether frame `n` is saved.
 pub(crate) fn wanted(n: u64) -> bool {
+    #[cfg(feature = "diagnostics")]
+    if crate::passrec::ridge_picture(n).is_some() { return true; }
     // Before the world, with `LARP_CAPTURE_WORLD`: every 16th frame too
     // (small pictures of menus, loading screens and title cards).
     let before_world = world_on() && n.is_multiple_of(16) && WORLD.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX;
@@ -270,6 +272,11 @@ pub(crate) fn wanted(n: u64) -> bool {
 
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
 pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
+    #[cfg(feature = "diagnostics")]
+    if let Some(path) = crate::passrec::ridge_picture(n) {
+        save_png(path, 1, width, height, pitch, bgra, rows);
+        return;
+    }
     save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
 }
 
@@ -280,6 +287,10 @@ pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, ro
 fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     let Some(folder) = folder() else { return };
     let step = if full_res() { 1usize } else { 2usize };
+    save_png(folder.join(format!("{name}.png")), step, width, height, pitch, bgra, rows);
+}
+
+fn save_png(path: PathBuf, step: usize, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     let (w, h) = ((width / step as u32).max(1), (height / step as u32).max(1));
     // Filter byte 0 per row, then RGB of every `step`-th pixel of every `step`-th row.
     let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
@@ -295,7 +306,7 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
             }
         }
     }
-    let path = folder.join(format!("{name}.png"));
+
     let write = move || {
         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
         let mut header = Vec::new();
@@ -423,7 +434,21 @@ fn read_back_of(
     }
 }
 
-/// Saves a frame read back by [`read_back`] (8-bit color only).
+fn unpack_rgb10(rows: &[u8], width: usize, height: usize, pitch: usize) -> Vec<u8> {
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    for row in rows.chunks_exact(pitch).take(height) {
+        for pixel in row[..width * 4].chunks_exact(4) {
+            let bits = u32::from_le_bytes(pixel.try_into().unwrap());
+            for shift in [0u32, 10, 20] {
+                rgba.push(((((bits >> shift) & 1023) * 255 + 511) / 1023) as u8);
+            }
+            rgba.push(255);
+        }
+    }
+    rgba
+}
+
+/// Saves the presented code values as an 8-bit preview, without tone mapping.
 pub(crate) fn save_read_back(
     frame: u64,
     buffer: &ID3D12Resource,
@@ -431,7 +456,7 @@ pub(crate) fn save_read_back(
 ) {
     let f = footprint.Footprint;
     let bgra = match f.Format {
-        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_R10G10B10A2_UNORM => false,
         DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,
         other => {
             tracing::warn!(format = other.0, "capture: picture not saved; not 8-bit colour");
@@ -447,7 +472,12 @@ pub(crate) fn save_read_back(
         }
         let len = f.RowPitch as usize * f.Height as usize;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
-        save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+        if f.Format == DXGI_FORMAT_R10G10B10A2_UNORM {
+            let rgba = unpack_rgb10(rows, f.Width as usize, f.Height as usize, f.RowPitch as usize);
+            save(frame, f.Width, f.Height, f.Width as usize * 4, false, &rgba);
+        } else {
+            save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+        }
         buffer.Unmap(0, None);
     }
 }
@@ -1647,6 +1677,13 @@ pub(crate) fn recent_levels() -> Vec<u8> {
 
 #[cfg(test)]
 mod packed_bgr_tests {
+    #[test]
+    fn rgb10_preview_ignores_alpha_and_padding() {
+        let rows: Vec<_> = [0xc00003ffu32, 0xdeadbeef, (512 << 10) | (1023 << 20), 0]
+            .into_iter().flat_map(u32::to_le_bytes).collect();
+        assert_eq!(super::unpack_rgb10(&rows, 1, 2, 8), [255, 0, 0, 255, 0, 128, 255, 255]);
+    }
+
     #[test]
     fn packed_bgr_targets_preserve_color_and_skip_row_padding() {
         // Each 2x2 target has red, green, blue and a mixed color. The first

@@ -937,6 +937,8 @@ pub fn mode_picked(picked: u32, answered: u32) {
 struct Feature {
     handle: usize,
     params: usize,
+    #[cfg(feature = "diagnostics")]
+    create_flags: i32,
     /// Render and output size it was made for.
     render: [u32; 2],
     output: [u32; 2],
@@ -1401,6 +1403,8 @@ fn make_feature(
     Some(Feature {
         handle: handle as usize,
         params: params as usize,
+        #[cfg(feature = "diagnostics")]
+        create_flags: flags,
         render,
         output,
         quality,
@@ -1550,7 +1554,9 @@ fn evaluate_with_history(
     }
 }
 
-fn view_to_clip(planes: [f32; 2], fov: f32, aspect: f32, depth_inverted: bool) -> Option<[[f32; 4]; 4]> {
+fn view_to_clip(planes: [f32; 2], fov: f32, render: [u32; 2], output: [u32; 2],
+                camera: Option<[f32; 2]>, depth_inverted: bool) -> Option<[[f32; 4]; 4]> {
+    let aspect = render[0] as f32 / render[1].max(1) as f32;
     let near = planes[0].min(planes[1]);
     let far = planes[0].max(planes[1]);
     if !(near > 0.0 && far > near && far.is_finite() && fov > 0.01 && fov < 3.1 && aspect > 0.1 && aspect < 10.0) {
@@ -1558,6 +1564,15 @@ fn view_to_clip(planes: [f32; 2], fov: f32, aspect: f32, depth_inverted: bool) -
     }
     let sx = 1.0 / ((fov / 2.0).tan() * aspect);
     let sy = 1.0 / (fov / 2.0).tan();
+    // The aligned render grid can have a different aspect from the camera.
+    // Reuse the same projection scales as the normal guides only if the
+    // dispatch confirms both the vertical FOV and the display aspect.
+    let [sx, sy] = camera.filter(|&[x, y]| {
+        x.is_finite() && y.is_finite() && x > 0.0 && y > 0.0
+            && output[0] > 0 && output[1] > 0
+            && (y / sy - 1.0).abs() < 0.001
+            && ((y / x) * output[1] as f32 / output[0] as f32 - 1.0).abs() < 0.001
+    }).unwrap_or([sx, sy]);
     let (a, b) = if depth_inverted {
         (near / (far - near), near * far / (far - near))
     } else {
@@ -1733,6 +1748,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
     let title_mask = resource(MASK_OFFSET);
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
+    #[cfg(feature = "diagnostics")]
+    let (title_jitter, title_output, title_exposure) = (jitter, out, exposure);
     if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
     }
@@ -1904,37 +1921,105 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             r.as_raw()
         });
 
+        // Use the same present number on both sides of the foreign call.
+        // Keep readback and logging outside the NGX mutex, including on RR fallback.
+        #[cfg(feature = "diagnostics")]
+        let ridge_before = |mode: &str, mask: Option<*mut c_void>, generated: Option<&ID3D12Resource>, motion: Option<&ID3D12Resource>| {
+            let frame = crate::queue::presented() + 1;
+            crate::passrec::ridge_recording(frame).then(|| {
+                let shot = crate::passrec::ngx_before(
+                    list, frame, dispatch, title_color, title_depth, title_vectors, title_mask, mask,
+                    generated, motion, || format!("mode={mode}"),
+                );
+                (frame, shot)
+            })
+        };
+        #[cfg(feature = "diagnostics")]
+        let ridge_log = |frame: u64, mode: &str, feature: &Feature, mask: Option<*mut c_void>,
+                         requested_reset: bool, sent_reset: bool, result: Result<bool, u32>,
+                         wtv: bool, vtc: bool| {
+            let source = match mask {
+                None => "None",
+                Some(_) if mask == reactive => "Title",
+                Some(_) => "Luminance",
+            };
+            let [mv_x, mv_y] = scale.map(|s| if s == 0.0 { 1.0 } else { s });
+            tracing::info!(
+                "Ridge NGX F8 frame={frame} dispatch={dispatch} mode={mode} ok={} error={:#x} \
+                 reset={sent_reset} title_reset={reset} requested_reset={requested_reset} \
+                 jitter_x={} jitter_y={} mv_x={mv_x} mv_y={mv_y} pre={} raw_pre={pre_exposure} ms={frame_ms} \
+                 render={}x{} output={}x{} planes={},{} fov={fov} wtv={wtv} vtc={vtc} \
+                 ctx_flags={:#x} dispatch_flags={dispatch_flags:#x} ngx_flags={:#x} reactive={source} \
+                 mask={:p} color={color:p} depth={depth:p} vectors={vectors:p} exposure={:p} out={dlss_out:p} \
+                 raw_jitter_x={} raw_jitter_y={} raw_mv_x={} raw_mv_y={} auto_exp={} quality={} \
+                 feature={:#x} list={raw:p} final_out={out:p} title_color={title_color:p} title_depth={title_depth:p} \
+                 title_vectors={title_vectors:p} title_mask={title_mask:p} title_exposure={title_exposure:p} title_output={title_output:p}",
+                result.is_ok(), result.err().unwrap_or(0), jitter[0], jitter[1], sanitize_pre_exposure(pre_exposure),
+                render[0], render[1], upscale[0], upscale[1], planes[0], planes[1], ctx.flags, feature.create_flags,
+                mask.unwrap_or(std::ptr::null_mut()), exposure.unwrap_or(std::ptr::null_mut()), title_jitter[0], title_jitter[1], scale[0], scale[1],
+                feature.auto_exposure, feature.quality, feature.handle,
+            );
+        };
+
         // The title mask wins below. Color is used only to synthesize its fallback.
         let fallback_color = color_res.as_ref().filter(|_| reactive.is_none());
-        if let Some(guides) = crate::rr::gather(list, render, ctx.flags, fallback_color) {
+        if let Some(mut guides) = crate::rr::gather(list, render, ctx.flags, fallback_color) {
             let request = FeatureRequest { packed: Some(guides.packed), ..request };
             let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, raw, render, request);
             if let Some(feature) = feature {
                 crate::cardzones::own(list, "layer: DLSS Ray Reconstruction");
                 let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
                 let wtv = guides.view.map(|v| v.world_to_view);
-                let vtc = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
+                let vtc = view_to_clip(planes, fov, render, upscale, guides.view.map(|v| v.scale), depth_inverted);
                 let rr_reset = reset || crate::rr::switching(true);
+                let generated = if !rr_reset && depth_inverted && ctx.flags & 6 == 0 && scale == [1.0, 1.0] && vtc.is_some() {
+                    crate::rr::motion::record(list, &mut guides, render,
+                        [title_vectors as usize, title_depth as usize], title_jitter, planes)
+                } else {
+                    None
+                };
+                let specular_mv = guides.specular_mv.as_ref().or(generated.as_ref());
+                let rr_hit = guides.hit.as_ref().filter(|_| generated.is_none());
                 let rr_reactive = bias_mask::for_dispatch(true, reactive, guides.reactive.as_ref().map(Interface::as_raw));
+                #[cfg(feature = "diagnostics")]
+                let (shot, mut sent_reset) = (ridge_before("RR", rr_reactive, guides.reactive.as_ref(), generated.as_ref()), rr_reset);
+                #[cfg(feature = "diagnostics")]
+                if let Some((frame, _)) = &shot {
+                    tracing::info!(
+                        "Ridge RR geometry frame={frame} dispatch={dispatch} camera={:?} projection={:?} hit={} specmv={}",
+                        guides.view.map(|v| v.scale), vtc.map(|m| [m[0][0], m[1][1]]),
+                        rr_hit.is_some(), specular_mv.is_some()
+                    );
+                }
                 let result = {
                     let _held = lock();
                     evaluate_with_history(&feature.last_evaluated, dispatch, rr_reset, |reset| {
+                        #[cfg(feature = "diagnostics")]
+                        { sent_reset = reset; }
                         set_eval_common(&map, color, dlss_out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, reset);
                         map.set_resource(c"DLSS.Input.DiffuseAlbedo", guides.albedo.as_raw());
                         map.set_resource(c"DLSS.Input.SpecularAlbedo", guides.specular.as_raw());
                         map.set_resource(c"GBuffer.Normals", guides.normals.as_raw());
                         map.set_resource(c"GBuffer.Roughness", guides.roughness.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
-                        map.set_resource(c"DLSSD.SpecularHitDistance", guides.hit.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
+                        map.set_resource(c"DLSSD.SpecularHitDistance", rr_hit.map_or(std::ptr::null_mut(), Interface::as_raw));
                         map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", rr_reactive.unwrap_or(std::ptr::null_mut()));
-                        map.set_resource(c"GBuffer.SpecularMvec", guides.specular_mv.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
+                        map.set_resource(c"GBuffer.SpecularMvec", specular_mv.map_or(std::ptr::null_mut(), Interface::as_raw));
                         map.set_pointer(c"WorldToViewMatrix", wtv.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
                         map.set_pointer(c"ViewToClipMatrix", vtc.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
                         // SAFETY: open host list, live RR feature, guide textures and parameter map.
                         unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
                     })
                 };
+                #[cfg(feature = "diagnostics")]
+                if let Some((frame, shot)) = shot {
+                    crate::passrec::ngx_after(list, shot, title_output, if result.is_ok() { dlss_out } else { std::ptr::null_mut() });
+                    ridge_log(frame, "RR", &feature, rr_reactive, rr_reset, sent_reset, result, wtv.is_some(), vtc.is_some());
+                }
                 state.after_foreign(list);
                 list.hold(Box::new(feature));
+                if generated.is_some() && result.is_err() {
+                    crate::rr::motion::disable();
+                }
                 evaluated_reset = result.map_err(crate::rr::eval_failed).ok();
                 if evaluated_reset.is_some() {
                     if !keep_sr_with_rr() {
@@ -1983,15 +2068,24 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             crate::cardzones::own(list, "layer: DLSS upscale");
             let sr_reset = reset || crate::rr::switching(false);
             let sr_reactive = bias_mask::for_dispatch(false, reactive, None);
+            #[cfg(feature = "diagnostics")]
+            let (shot, mut sent_reset) = (ridge_before("SR", sr_reactive, None, None), sr_reset);
             let result = {
                 let _held = lock();
                 evaluate_with_history(&feature.last_evaluated, dispatch, sr_reset, |reset| {
+                    #[cfg(feature = "diagnostics")]
+                    { sent_reset = reset; }
                     set_eval_common(&map, color, dlss_out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, reset);
                     map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", sr_reactive.unwrap_or(std::ptr::null_mut()));
                     // SAFETY: an open host list, a live feature and its map.
                     unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
                 })
             };
+            #[cfg(feature = "diagnostics")]
+            if let Some((frame, shot)) = shot {
+                crate::passrec::ngx_after(list, shot, title_output, if result.is_ok() { dlss_out } else { std::ptr::null_mut() });
+                ridge_log(frame, "SR", &feature, sr_reactive, sr_reset, sent_reset, result, false, false);
+            }
             state.after_foreign(list);
             list.hold(Box::new(feature));
             evaluated_reset = result.map_err(|result| once_failed("evaluating", result)).ok();
@@ -2106,6 +2200,27 @@ mod tests {
         Console, DLSS, FSR, OWN, QUALITY, XESS, feature_request, scaled_size, native_allowed, perf_quality,
         resolved_scale, sanitize_pre_exposure,
     };
+
+    #[test]
+    fn rr_camera_scale_respects_aligned_render_and_rejects_stale_views() {
+        for inverted in [true, false] {
+            let project = |scale, output| super::view_to_clip(
+                [10000.0, 0.05], 0.8648155, [1488, 832], output, scale, inverted).unwrap();
+            let display = [2560, 1440];
+            let old = project(None, display);
+            let camera = [1.2187501, 2.166667];
+            let actual = project(Some(camera), display);
+            assert_eq!([actual[0][0], actual[1][1]], camera);
+            assert_eq!(&actual[2..], &old[2..]);
+            assert!((old[0][0] / camera[0] - 1.0).abs() * 744.0 > 4.4);
+            for bad in [[0., 0.], [f32::NAN, camera[1]], [camera[0], f32::INFINITY],
+                        [1., 1.7777778], [1., camera[1]]] {
+                assert_eq!(project(Some(bad), display), old);
+            }
+            assert_eq!(project(Some(camera), [0, 0]), old);
+            assert_eq!(project(Some(camera), [1920, 1200]), old);
+        }
+    }
 
     #[test]
     fn frame_history_forwards_the_evaluated_reset_across_gaps_and_switches() {

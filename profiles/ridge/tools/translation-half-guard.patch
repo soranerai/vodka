@@ -1,0 +1,59 @@
+diff --git a/crates/larp-shader/src/emit/bitcode/opt.rs b/crates/larp-shader/src/emit/bitcode/opt.rs
+index b9133322..b0407991 100644
+--- a/crates/larp-shader/src/emit/bitcode/opt.rs
++++ b/crates/larp-shader/src/emit/bitcode/opt.rs
+@@ -3697,7 +3697,11 @@ impl Module {
+     }
+
+     fn rounded_half_source(&self, v: V) -> Option<V> {
+-        self.unary_arg(v, "dx.op.legacyF32ToF16", 130)
++        // A pack is a precision boundary, even under fast math. Reusing an
++        // arbitrary float here disagrees with users of the packed bits.
++        // A value widened from a half is already at the required precision.
++        let x = self.unary_arg(v, "dx.op.legacyF32ToF16", 130)?;
++        self.unary_arg(x, "dx.op.legacyF16ToF32", 131).map(|_| x)
+     }
+
+     /// The widening conversion consumes only the low half of its operand.
+@@ -13991,8 +13995,8 @@ mod tests {
+     }
+
+     #[test]
+-    fn f16_round_trip_folds_only_the_widening_use_and_only_with_fast_fp() {
+-        for fast in [false, true] {
++    fn f16_round_trip_keeps_rounding_unless_already_half_precision() {
++        for (fast, already_half) in [(false, false), (true, false), (false, true), (true, true)] {
+             let mut s = Shader::new(false);
+             s.m.set_fast_fp(fast);
+             let b = s.entry;
+@@ -14000,6 +14004,11 @@ mod tests {
+             let bits = s.m.global("i", s.t.i32, 3);
+             let x = s.m.load(b, float);
+             let old = s.m.load(b, bits);
++            let x = if already_half {
++                s.op(b, "legacyF16ToF32", Attr::ReadNone, s.t.f32, 131, &[old])
++            } else {
++                x
++            };
+             let half = s.op(b, "legacyF32ToF16", Attr::ReadNone, s.t.i32, 130, &[x]);
+             let lo = s.m.i32(0xffff);
+             let hi = s.m.i32(0xffff_0000);
+@@ -14022,7 +14031,8 @@ mod tests {
+             s.m.terminate(b, Term::Ret);
+             s.m.optimise(FOLD | DEAD | INT_RANGE | IDIOMS);
+             let kept = calls(&s.m, b, "dx.op.legacyF16ToF32");
+-            assert_eq!(kept.len(), if fast { 2 } else { 6 });
++            let folded = fast && already_half;
++            assert_eq!(kept.len(), usize::from(already_half) + if folded { 2 } else { 6 });
+             let stored: Vec<_> = s.m.blocks[b]
+                 .body
+                 .iter()
+@@ -14033,7 +14043,7 @@ mod tests {
+                 .collect();
+             assert_eq!(
+                 stored.iter().filter(|&&v| v == x).count(),
+-                if fast { 4 } else { 0 }
++                if folded { 4 } else { 0 }
+             );
+             assert_eq!(stored.last(), Some(&packed_hi));
+             assert_eq!(calls(&s.m, b, "dx.op.legacyF32ToF16"), [half]);

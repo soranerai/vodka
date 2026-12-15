@@ -7,12 +7,16 @@ const { root, dxc, work, assembler, validator } = require('./context.cjs')
 const read = f => fs.readFileSync(f, 'utf8').replaceAll('\r', '')
 const dump = f => cp.execFileSync(dxc,['-dumpbin', f], {encoding:'utf8',maxBuffer:30e6}).replaceAll('\r','')
 const ids = new Map([
-    ['2dc364df5d3278b8',24], ['f0c91b4d2578f5bf',23],
+    ['2dc364df5d3278b8',26], ['f0c91b4d2578f5bf',23],
     ['915ed81ea580a276',44], ['1f1fbd86759b3da2',9],
 ])
 const manifest = read(root+'compute3/manifest.csv').trim().split('\n')
 const entries = read(root+'dispatch/entries.rs')
 const cases = []
+if (require.main !== module) {
+    module.exports = {optimize}
+    return
+}
 process.chdir(work)
 console.log('Build directory',work)
 if (process.argv.includes('--bench')) fs.mkdirSync('probe')
@@ -54,7 +58,7 @@ for (const [id,count] of ids) {
     }
 }
 if(cases.length) fs.writeFileSync('probe/cases.txt',cases.join('\n'))
-console.log('Verified four compute3 variants, 100 descriptor clamps precomputed')
+console.log('Verified', ids.size, 'variants,', [...ids.values()].reduce((a,b)=>a+b,0), 'descriptor clamps precomputed')
 
 // Fail closed on any other use of a compact dword, including a use through
 // another extraction. Leave all address/offset clamps and comparisons intact.

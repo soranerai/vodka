@@ -92,6 +92,40 @@ float2 spvUnpackHalf2x16(uint value)
     return f16tof32(uint2(value & 0xffff, value >> 16));
 }
 
+// Temporal reprojection tests the distance perpendicular to the light ray.
+// Near parallelism, |delta|^2 - projection^2 can round just below zero in
+// FP32. A NaN from sqrt then drops a valid history tap for one frame.
+// Repair only roundoff within eight FP32 epsilons of projection^2 and
+// within a quarter of the acceptance radius in distance. Keep the original
+// strict radius test, depth/validity masks, bilinear weights and history age.
+bool shadow_history_in_radius(float distance2, float projection, float radius)
+{
+    float tolerance = min((9.5367431640625e-7f * projection) * projection,
+                          (0.0625f * radius) * radius);
+    return distance2 >= -tolerance && sqrt(max(0.0f, distance2)) < radius;
+}
+
+// Only the pixel with a fresh ray updates its history. The three other
+// phases still use the game's reprojection and disocclusion paths.
+// Motion is in full-resolution pixels. Support is the bilinear weight
+// remaining after the four geometric validity tests, before normalization.
+float distant_shadow_resolve(float history, float delta, float age, float support,
+                             float2 motion, float contrast)
+{
+    // Reject extra persistence on young, poorly supported or moving surfaces.
+    float still = saturate(1.0f - dot(motion, motion) * 4.0f);
+    float confidence = still * saturate(4.0f * support - 2.0f)
+                       * saturate(0.5f * (age - 2.0f));
+    // Only mixed shadows need the longer filter. Do not mix samples across
+    // silhouettes. Neighbours are evidence of variance, never colour inputs.
+    float mixed = saturate(8.0f * min(history, 1.0f - history));
+    float stable = confidence * mixed * contrast;
+    // Bound the extra lag and avoid stalling the sqrt-encoded UNORM8 history.
+    // Increase the effective window by at most eight fresh ray updates.
+    float filtered = rcp(max(1.0f, age + stable * 8.0f));
+    return mad(filtered, delta, history);
+}
+
 void comp_main()
 {
     uint4 _73 = asuint(_52_m0[1u]);
@@ -955,6 +989,12 @@ void comp_main()
                 uint _8074 = WaveReadLaneAt(_8063, _8068);
                 uint _8077 = (_247 && (_248 && (0.0f == _8026))) ? _8038 : _8027;
                 uint _8079 = WaveReadLaneAt(_7882, _8068);
+                // Exclude the current ray from the contrast estimate to avoid
+                // selectively rejecting the minority outcome on noisy penumbrae.
+                float3 neighbors = asfloat(uint3(_8046, _8052, _8079));
+                float highRay = max(neighbors.x, max(neighbors.y, neighbors.z));
+                float lowRay = min(neighbors.x, min(neighbors.y, neighbors.z));
+                float shadowContrast = saturate((highRay - lowRay) * 2.0f);
                 float _8080 = asfloat(_8077);
                 float _8081 = asfloat(_8072);
                 bool _8082 = _8080 > _8081;
@@ -1196,16 +1236,16 @@ void comp_main()
                     float _8673 = (_8651 || _8671) ? 0.0f : _8670;
                     float _8674 = _8656 * _8624;
                     float _8676 = (_8671 || _8643) ? 0.0f : _8674;
-                    float _8677 = asfloat((_247 && (_248 && (_8313 && (_8315 && ((0u != _8621) && (sqrt(mad(_8599, _8584, mad(_8565, _8565, mad(_8531, _8531, _8533 ? 0.0f : _8532)))) < _8629)))))) ? 1065353216u : 0u);
+                    float _8677 = asfloat((_247 && (_248 && (_8313 && (_8315 && ((0u != _8621) && (shadow_history_in_radius(mad(_8599, _8584, mad(_8565, _8565, mad(_8531, _8531, _8533 ? 0.0f : _8532))), _8584, _8629))))))) ? 1065353216u : 0u);
                     float _8678 = _8653 * _8677;
                     float _8682 = ((_8653 == 0.0f) || (_8677 == 0.0f)) ? 0.0f : _8678;
-                    float _8689 = asfloat((_247 && (_248 && (_8313 && (_8315 && ((0u != _8632) && (sqrt(mad(_8603, _8586, mad(_8554, _8554, mad(_8540, _8540, _8542 ? 0.0f : _8541)))) < _8629)))))) ? 1065353216u : 0u);
+                    float _8689 = asfloat((_247 && (_248 && (_8313 && (_8315 && ((0u != _8632) && (shadow_history_in_radius(mad(_8603, _8586, mad(_8554, _8554, mad(_8540, _8540, _8542 ? 0.0f : _8541))), _8586, _8629))))))) ? 1065353216u : 0u);
                     float _8690 = _8646 * _8689;
                     float _8694 = ((_8646 == 0.0f) || (_8689 == 0.0f)) ? 0.0f : _8690;
-                    float _8701 = asfloat((_247 && (_248 && (_8313 && (_8315 && ((0u != _8636) && (sqrt(mad(_8618, _8606, mad(_8576, _8576, mad(_8571, _8571, _8569 ? 0.0f : _8568)))) < _8629)))))) ? 1065353216u : 0u);
+                    float _8701 = asfloat((_247 && (_248 && (_8313 && (_8315 && ((0u != _8636) && (shadow_history_in_radius(mad(_8618, _8606, mad(_8576, _8576, mad(_8571, _8571, _8569 ? 0.0f : _8568))), _8606, _8629))))))) ? 1065353216u : 0u);
                     float _8703 = _8673 * _8701;
                     float _8707 = ((_8673 == 0.0f) || (_8701 == 0.0f)) ? 0.0f : _8703;
-                    float _8708 = asfloat((_247 && (_248 && (_8313 && (_8315 && ((0u != _8634) && (sqrt(mad(_8612, _8602, mad(_8579, _8579, mad(_8561, _8561, _8559 ? 0.0f : _8558)))) < _8629)))))) ? 1065353216u : 0u);
+                    float _8708 = asfloat((_247 && (_248 && (_8313 && (_8315 && ((0u != _8634) && (shadow_history_in_radius(mad(_8612, _8602, mad(_8579, _8579, mad(_8561, _8561, _8559 ? 0.0f : _8558))), _8602, _8629))))))) ? 1065353216u : 0u);
                     float _8710 = _8676 * _8708;
                     float _8714 = ((_8676 == 0.0f) || (_8708 == 0.0f)) ? 0.0f : _8710;
                     float _8715 = mad(_8673, _8701, _8682) + mad(_8676, _8708, _8694);
@@ -1257,8 +1297,7 @@ void comp_main()
                         float _8801 = asfloat(_7882) - _8794;
                         uint _8806 = _8799 | _8007;
                         uint _8812 = _8796 ? asuint(((_8806 & 2147483647u) == 0u) ? asfloat(_8806) : min(asfloat(_8799), _8006)) : asuint(_8792);
-                        float _8824 = 1.0f / asfloat(_8796 ? asuint((((1065353216u | _8812) & 2147483647u) == 0u) ? asfloat(1065353216u & _8812) : max(1.0f, asfloat(_8812))) : _8785);
-                        _11982 = _8796 ? asuint(mad(asfloat(_8796 ? asuint(_8824) : _8785), asfloat(_8796 ? asuint(_8801) : asuint(_8772)), _8794)) : asuint(_8794);
+                        _11982 = _8796 ? asuint(distant_shadow_resolve(_8794, _8801, asfloat(_8812), _8715, _8267.xy, shadowContrast)) : asuint(_8794);
                         _11983 = _8812;
                         _11984 = asuint(_8754);
                         _11985 = 0u;
@@ -1546,16 +1585,16 @@ void comp_main()
                     uint _9502 = (_9292 >> 8u) & 15u;
                     uint _9504 = (_9296 >> 8u) & 15u;
                     uint _9508 = (_9290 >> 8u) & 15u;
-                    float _9529 = asfloat((_247 && (_248 && (_9129 && (_9131 && ((0u != _9498) && (sqrt(mad(_9488, _9479, mad(_9459, _9459, mad(_9431, _9431, _9427 ? 0.0f : _9432)))) < _9346)))))) ? 1065353216u : 0u);
+                    float _9529 = asfloat((_247 && (_248 && (_9129 && (_9131 && ((0u != _9498) && (shadow_history_in_radius(mad(_9488, _9479, mad(_9459, _9459, mad(_9431, _9431, _9427 ? 0.0f : _9432))), _9479, _9346))))))) ? 1065353216u : 0u);
                     float _9530 = _9352 * _9529;
                     float _9534 = ((_9352 == 0.0f) || (_9529 == 0.0f)) ? 0.0f : _9530;
-                    float _9542 = asfloat((_247 && (_248 && (_9129 && (_9131 && ((0u != _9502) && (sqrt(mad(_9492, _9484, mad(_9472, _9472, mad(_9443, _9443, _9440 ? 0.0f : _9444)))) < _9346)))))) ? 1065353216u : 0u);
+                    float _9542 = asfloat((_247 && (_248 && (_9129 && (_9131 && ((0u != _9502) && (shadow_history_in_radius(mad(_9492, _9484, mad(_9472, _9472, mad(_9443, _9443, _9440 ? 0.0f : _9444))), _9484, _9346))))))) ? 1065353216u : 0u);
                     float _9543 = _9339 * _9542;
                     float _9547 = ((_9339 == 0.0f) || (_9542 == 0.0f)) ? 0.0f : _9543;
-                    float _9554 = asfloat((_247 && (_248 && (_9129 && (_9131 && ((0u != _9504) && (sqrt(mad(_9494, _9486, mad(_9475, _9475, mad(_9451, _9451, _9453 ? 0.0f : _9456)))) < _9346)))))) ? 1065353216u : 0u);
+                    float _9554 = asfloat((_247 && (_248 && (_9129 && (_9131 && ((0u != _9504) && (shadow_history_in_radius(mad(_9494, _9486, mad(_9475, _9475, mad(_9451, _9451, _9453 ? 0.0f : _9456))), _9486, _9346))))))) ? 1065353216u : 0u);
                     float _9556 = _9356 * _9554;
                     float _9560 = ((_9356 == 0.0f) || (_9554 == 0.0f)) ? 0.0f : _9556;
-                    float _9561 = asfloat((_247 && (_248 && (_9129 && (_9131 && ((0u != _9508) && (sqrt(mad(_9499, _9490, mad(_9481, _9481, mad(_9465, _9465, _9467 ? 0.0f : _9470)))) < _9346)))))) ? 1065353216u : 0u);
+                    float _9561 = asfloat((_247 && (_248 && (_9129 && (_9131 && ((0u != _9508) && (shadow_history_in_radius(mad(_9499, _9490, mad(_9481, _9481, mad(_9465, _9465, _9467 ? 0.0f : _9470))), _9490, _9346))))))) ? 1065353216u : 0u);
                     float _9563 = _9359 * _9561;
                     float _9567 = ((_9359 == 0.0f) || (_9561 == 0.0f)) ? 0.0f : _9563;
                     float _9568 = mad(_9356, _9554, _9534) + mad(_9359, _9561, _9547);
@@ -1609,11 +1648,10 @@ void comp_main()
                         float _9654 = asfloat(_7882) - _9646;
                         uint _9659 = _9652 | _8007;
                         uint _9665 = _9649 ? asuint(((_9659 & 2147483647u) == 0u) ? asfloat(_9659) : min(asfloat(_9652), _8006)) : _9645;
-                        float _9677 = 1.0f / asfloat(_9649 ? asuint((((1065353216u | _9665) & 2147483647u) == 0u) ? asfloat(1065353216u & _9665) : max(1.0f, asfloat(_9665))) : _9637);
                         _11978 = _9665;
                         _11979 = 0u;
                         _11980 = asuint(_9630);
-                        _11981 = _9649 ? asuint(mad(asfloat(_9649 ? asuint(_9677) : _9637), asfloat(_9649 ? asuint(_9654) : asuint(_9623)), _9646)) : asuint(_9646);
+                        _11981 = _9649 ? asuint(distant_shadow_resolve(_9646, _9654, asfloat(_9665), _9568, _9090.xy, shadowContrast)) : asuint(_9646);
                     }
                     else
                     {
@@ -1899,16 +1937,16 @@ void comp_main()
                     uint _10353 = (_10145 >> 8u) & 15u;
                     uint _10355 = (_10149 >> 8u) & 15u;
                     uint _10359 = (_10143 >> 8u) & 15u;
-                    float _10381 = asfloat((_247 && (_248 && (_9980 && (_9982 && ((0u != _10349) && (sqrt(mad(_10339, _10330, mad(_10310, _10310, mad(_10282, _10282, _10278 ? 0.0f : _10283)))) < _10183)))))) ? 1065353216u : 0u);
+                    float _10381 = asfloat((_247 && (_248 && (_9980 && (_9982 && ((0u != _10349) && (shadow_history_in_radius(mad(_10339, _10330, mad(_10310, _10310, mad(_10282, _10282, _10278 ? 0.0f : _10283))), _10330, _10183))))))) ? 1065353216u : 0u);
                     float _10382 = _10196 * _10381;
                     float _10386 = ((_10196 == 0.0f) || (_10381 == 0.0f)) ? 0.0f : _10382;
-                    float _10393 = asfloat((_247 && (_248 && (_9980 && (_9982 && ((0u != _10353) && (sqrt(mad(_10343, _10335, mad(_10323, _10323, mad(_10294, _10294, _10291 ? 0.0f : _10295)))) < _10183)))))) ? 1065353216u : 0u);
+                    float _10393 = asfloat((_247 && (_248 && (_9980 && (_9982 && ((0u != _10353) && (shadow_history_in_radius(mad(_10343, _10335, mad(_10323, _10323, mad(_10294, _10294, _10291 ? 0.0f : _10295))), _10335, _10183))))))) ? 1065353216u : 0u);
                     float _10394 = _10205 * _10393;
                     float _10398 = ((_10205 == 0.0f) || (_10393 == 0.0f)) ? 0.0f : _10394;
-                    float _10405 = asfloat((_247 && (_248 && (_9980 && (_9982 && ((0u != _10355) && (sqrt(mad(_10345, _10337, mad(_10326, _10326, mad(_10302, _10302, _10304 ? 0.0f : _10307)))) < _10183)))))) ? 1065353216u : 0u);
+                    float _10405 = asfloat((_247 && (_248 && (_9980 && (_9982 && ((0u != _10355) && (shadow_history_in_radius(mad(_10345, _10337, mad(_10326, _10326, mad(_10302, _10302, _10304 ? 0.0f : _10307))), _10337, _10183))))))) ? 1065353216u : 0u);
                     float _10407 = _10200 * _10405;
                     float _10411 = ((_10200 == 0.0f) || (_10405 == 0.0f)) ? 0.0f : _10407;
-                    float _10412 = asfloat((_247 && (_248 && (_9980 && (_9982 && ((0u != _10359) && (sqrt(mad(_10350, _10341, mad(_10332, _10332, mad(_10316, _10316, _10318 ? 0.0f : _10321)))) < _10183)))))) ? 1065353216u : 0u);
+                    float _10412 = asfloat((_247 && (_248 && (_9980 && (_9982 && ((0u != _10359) && (shadow_history_in_radius(mad(_10350, _10341, mad(_10332, _10332, mad(_10316, _10316, _10318 ? 0.0f : _10321))), _10341, _10183))))))) ? 1065353216u : 0u);
                     float _10414 = _10208 * _10412;
                     float _10418 = ((_10208 == 0.0f) || (_10412 == 0.0f)) ? 0.0f : _10414;
                     float _10419 = mad(_10200, _10405, _10386) + mad(_10208, _10412, _10398);
@@ -1959,10 +1997,9 @@ void comp_main()
                         float _10504 = asfloat(_7882) - _10496;
                         uint _10509 = _10502 | _8007;
                         uint _10515 = _10499 ? asuint(((_10509 & 2147483647u) == 0u) ? asfloat(_10509) : min(asfloat(_10502), _8006)) : _10495;
-                        float _10527 = 1.0f / asfloat(_10499 ? asuint((((1065353216u | _10515) & 2147483647u) == 0u) ? asfloat(1065353216u & _10515) : max(1.0f, asfloat(_10515))) : _10491);
                         _11975 = _10515;
                         _11976 = 0u;
-                        _11977 = _10499 ? asuint(mad(asfloat(_10499 ? asuint(_10527) : _10491), asfloat(_10499 ? asuint(_10504) : asuint(_10474)), _10496)) : asuint(_10496);
+                        _11977 = _10499 ? asuint(distant_shadow_resolve(_10496, _10504, asfloat(_10515), _10419, _9939.xy, shadowContrast)) : asuint(_10496);
                     }
                     else
                     {
@@ -2235,16 +2272,16 @@ void comp_main()
                     uint _11194 = (_10975 >> 8u) & 15u;
                     uint _11196 = (_10979 >> 8u) & 15u;
                     uint _11200 = (_10973 >> 8u) & 15u;
-                    float _11221 = asfloat((_247 && (_248 && (_10814 && (_10816 && ((0u != _11190) && (sqrt(mad(_11180, _11171, mad(_11151, _11151, mad(_11125, _11125, _11121 ? 0.0f : _11126)))) < _11027)))))) ? 1065353216u : 0u);
+                    float _11221 = asfloat((_247 && (_248 && (_10814 && (_10816 && ((0u != _11190) && (shadow_history_in_radius(mad(_11180, _11171, mad(_11151, _11151, mad(_11125, _11125, _11121 ? 0.0f : _11126))), _11171, _11027))))))) ? 1065353216u : 0u);
                     float _11222 = _11039 * _11221;
                     float _11226 = ((_11039 == 0.0f) || (_11221 == 0.0f)) ? 0.0f : _11222;
-                    float _11234 = asfloat((_247 && (_248 && (_10814 && (_10816 && ((0u != _11194) && (sqrt(mad(_11184, _11176, mad(_11164, _11164, mad(_11137, _11137, _11134 ? 0.0f : _11138)))) < _11027)))))) ? 1065353216u : 0u);
+                    float _11234 = asfloat((_247 && (_248 && (_10814 && (_10816 && ((0u != _11194) && (shadow_history_in_radius(mad(_11184, _11176, mad(_11164, _11164, mad(_11137, _11137, _11134 ? 0.0f : _11138))), _11176, _11027))))))) ? 1065353216u : 0u);
                     float _11235 = _11050 * _11234;
                     float _11239 = ((_11050 == 0.0f) || (_11234 == 0.0f)) ? 0.0f : _11235;
-                    float _11246 = asfloat((_247 && (_248 && (_10814 && (_10816 && ((0u != _11196) && (sqrt(mad(_11186, _11178, mad(_11167, _11167, mad(_11143, _11143, _11145 ? 0.0f : _11148)))) < _11027)))))) ? 1065353216u : 0u);
+                    float _11246 = asfloat((_247 && (_248 && (_10814 && (_10816 && ((0u != _11196) && (shadow_history_in_radius(mad(_11186, _11178, mad(_11167, _11167, mad(_11143, _11143, _11145 ? 0.0f : _11148))), _11178, _11027))))))) ? 1065353216u : 0u);
                     float _11247 = _11043 * _11246;
                     float _11251 = ((_11043 == 0.0f) || (_11246 == 0.0f)) ? 0.0f : _11247;
-                    float _11253 = asfloat((_247 && (_248 && (_10814 && (_10816 && ((0u != _11200) && (sqrt(mad(_11191, _11182, mad(_11173, _11173, mad(_11161, _11161, _11158 ? 0.0f : _11162)))) < _11027)))))) ? 1065353216u : 0u);
+                    float _11253 = asfloat((_247 && (_248 && (_10814 && (_10816 && ((0u != _11200) && (shadow_history_in_radius(mad(_11191, _11182, mad(_11173, _11173, mad(_11161, _11161, _11158 ? 0.0f : _11162))), _11182, _11027))))))) ? 1065353216u : 0u);
                     float _11255 = _11047 * _11253;
                     float _11259 = ((_11047 == 0.0f) || (_11253 == 0.0f)) ? 0.0f : _11255;
                     float _11260 = mad(_11043, _11246, _11226) + mad(_11047, _11253, _11239);
@@ -2295,10 +2332,9 @@ void comp_main()
                         float _11345 = asfloat(_7882) - _11337;
                         uint _11350 = _11343 | _8007;
                         uint _11356 = _11340 ? asuint(((_11350 & 2147483647u) == 0u) ? asfloat(_11350) : min(asfloat(_11343), _8006)) : _11336;
-                        float _11368 = 1.0f / asfloat(_11340 ? asuint((((1065353216u | _11356) & 2147483647u) == 0u) ? asfloat(1065353216u & _11356) : max(1.0f, asfloat(_11356))) : _11332);
                         _11972 = 0u;
                         _11973 = _11356;
-                        _11974 = _11340 ? asuint(mad(asfloat(_11340 ? asuint(_11368) : _11332), asfloat(_11340 ? asuint(_11345) : asuint(_11321)), _11337)) : asuint(_11337);
+                        _11974 = _11340 ? asuint(distant_shadow_resolve(_11337, _11345, asfloat(_11356), _11260, _10778.xy, shadowContrast)) : asuint(_11337);
                     }
                     else
                     {

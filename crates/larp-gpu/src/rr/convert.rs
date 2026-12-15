@@ -16,6 +16,9 @@ use super::{Map, Normals, Roughness, Specular};
 use crate::barriers::{Texture, record_textures, srv_to_uav_around};
 use crate::host::HostList;
 
+#[path = "spec_motion.rs"]
+pub(crate) mod motion;
+
 pub(super) const NOV: f32 = 0.5;
 pub(super) const UNWRITTEN: f32 = 0.5;
 const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -200,7 +203,11 @@ unsafe impl Sync for Made {}
 impl Made {
     fn new(device: &ID3D12Device, kinds: Kinds) -> Result<Made, String> {
         let source = format!("{}{SOURCE}", kinds.defines());
-        let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+        Self::compile_source(device, &source)
+    }
+
+    fn compile_source(device: &ID3D12Device, source: &str) -> Result<Made, String> {
+        let code = crate::host::compile(source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
             .map_err(|e| format!("HLSL compile: {e}"))?;
         // SAFETY: valid compiled DXBC blob containing `[RootSignature(RS)]`.
         unsafe {

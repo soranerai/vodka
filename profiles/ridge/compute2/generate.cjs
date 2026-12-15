@@ -95,7 +95,10 @@ const probes=process.argv.includes('--bench') ? require('../tools/compute-inputs
 function emit(filename,id,stage,rows,zero,txt){
  const before=txt
  const start=0,plan=[]
- for(let r of [...rows].sort((a,b)=>b.width-a.width)){
+ // alpha-grid clones a descriptor read before its original use. Allocate
+ // the original rows first so the clone reuses the shipped compact slot.
+ const clone = r => id==='34992f2b65a789a5' && r.result.startsWith('%grid_h')
+ for(let r of [...rows].sort((a,b)=>b.width-a.width || Number(clone(a))-Number(clone(b)))){
    let {width,lane}=r
    let keys=Array.from({length:width},(_,i)=>lane+':'+(r.word+i))
    let pos=plan.findIndex((k,i)=>i%4+width<=4&&keys.every((v,j)=>plan[i+j]===v))
@@ -197,6 +200,10 @@ function optimize(txt,layout) {
 }
 
 const activeIDs=new Set(read(dest+'inputs.csv').trim().split('\n').slice(1).map(l=>l.split(',')).filter(r=>r[3]==='active').map(r=>r[0]))
+if (require.main !== module) {
+ module.exports = {analyze,emit,manifest,dump}
+ return
+}
 console.log('Build directory',work)
 for(const line of read(dest+'inputs.csv').trim().split('\n').slice(1)){
  const [id,baseSHA,variantSHA]=line.split(',')

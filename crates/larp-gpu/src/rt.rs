@@ -5647,6 +5647,36 @@ fn changed_position_views(previous: &mut Option<[u64; 4]>, current: [u64; 4]) ->
     previous.replace(current).map_or([true; 4], |old| std::array::from_fn(|i| old[i] != current[i]))
 }
 
+// Only the title/host pairs define searchable rows. index_blas appends a
+// hash index to the offsets buffer after its per-row prefix.
+#[cfg(feature = "diagnostics")]
+fn instance_offset(table: &[u64], offsets: &[u32], bottom: u64) -> Option<u32> {
+    let (pairs, _) = table.as_chunks::<2>();
+    let row = pairs.binary_search_by_key(&bottom, |pair| pair[0]).ok()?;
+    offsets.get(row).copied()
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+#[test]
+fn instance_offset_excludes_blas_hash_slots() {
+    for rows in [692u32, 694] {
+        let address = |i: u32| 0x1_0000_0000u64 + u64::from(i) * 256;
+        let table: Vec<_> = (0..rows).flat_map(|i| [address(i), 0x1000 + u64::from(i)]).collect();
+        let mut offsets: Vec<_> = (0..rows).collect();
+        offsets[1] = NONE;
+        let plain = offsets.clone();
+        assert_eq!(index_blas(&table, &mut offsets), 2047);
+        for data in [&plain, &offsets] {
+            for i in 0..rows {
+                assert_eq!(instance_offset(&table, data, address(i)), Some(plain[i as usize]));
+            }
+            assert_eq!(instance_offset(&table, data, address(0) - 1), None);
+            assert_eq!(instance_offset(&table, data, address(2) + 1), None);
+            assert_eq!(instance_offset(&table, data, address(rows)), None);
+        }
+    }
+}
+
 /// Counts (diagnostics) the instances of a top-level build (`described`, as the call read them)
 /// whose bottom level has a copy, and those whose bottom level has a host structure without
 /// one, by the instance pass's table of (title, host) pairs and the copies' offsets beside it;
@@ -5661,18 +5691,8 @@ fn count_instances(described: &[[u32; 16]], table: &[u64], offsets: &[u32]) {
         if bottom == 0 {
             continue;
         }
-        // (the table's title addresses are sorted, as the pass searches them)
-        let (mut lo, mut hi) = (0, offsets.len());
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            if table[2 * mid] < bottom {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        if lo < offsets.len() && table[2 * lo] == bottom {
-            if offsets[lo] != NONE {
+        if let Some(offset) = instance_offset(table, offsets, bottom) {
+            if offset != NONE {
                 with += 1;
             } else {
                 without += 1;

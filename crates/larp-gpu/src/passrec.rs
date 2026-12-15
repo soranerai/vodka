@@ -105,8 +105,21 @@ fn config() -> Option<&'static Config> {
     CONFIG.get_or_init(read_config).as_ref()
 }
 
+fn ridge_config() -> Config {
+    Config {
+        watch: Vec::new(), first: 1, copies: 1800, consts: 256, ring: 0, flash: false,
+        crop: Some([0.475, 0.465, 0.05, 0.07]), depth: false,
+        pool: 512 << 20, chunk: 32 << 20, backlog: 480 << 20, session_cap: 1536 << 20,
+    }
+}
+
 fn read_config() -> Option<Config> {
-    let list = std::env::var("LARP_RECORD").ok()?;
+    // Ridge diagnostics only: F8 records a bounded central crop. A normal
+    // explicit pass-recorder configuration always has priority.
+    let Ok(list) = std::env::var("LARP_RECORD") else {
+        ridge_dir()?;
+        return Some(ridge_config());
+    };
     let mut watch = Vec::new();
     for entry in list.split(',').map(str::trim).filter(|e| !e.is_empty()) {
         let (hash, mode) = entry.split_once(':').unwrap_or((entry, ""));
@@ -186,8 +199,439 @@ fn read_config() -> Option<Config> {
 }
 
 /// Whether the recorder is on (`LARP_RECORD` names a program).
-pub fn on() -> bool {
+pub fn available() -> bool {
     config().is_some()
+}
+
+pub fn on() -> bool {
+    config().is_some_and(|c| !c.watch.is_empty() || TOGGLE.load(Relaxed))
+}
+
+const RIDGE_FRAMES: u64 = 20;
+static RIDGE_START: AtomicU64 = AtomicU64::new(u64::MAX);
+// Address for comparison only. Reacquire a live host texture for every copy.
+static RIDGE_LIGHT_MASK: AtomicU64 = AtomicU64::new(0);
+// Learned from the Alpha dispatch. Match only the two actual title resources
+// on later F8 frames, never every half-resolution texture with these formats.
+static ALPHA_DISTANCE: AtomicU64 = AtomicU64::new(0);
+static ALPHA_MASK: AtomicU64 = AtomicU64::new(0);
+// Only an identity hint. Reacquire the live resource and verify its shape
+// and UAV binding on every match. No shader constants or extra GPU pool.
+static RAY_COLOUR: AtomicU64 = AtomicU64::new(0);
+const RAY_WRITER: &str = "ridge-ray-writer ";
+const RAY_BUDGET: &str = "03e3e26783a5799b";
+const RAY_BINS: &str = "dd411d22d78b3625";
+fn ray_stage(hash: &str) -> Option<(u32, u32)> {
+    // Local table intervals, verified against two complete pass recordings.
+    // Retain both sides of the UAV, including the dispatch that marks skips.
+    match hash {
+        "2cc4c197ee29e291" => Some((14, 14)),
+        "7168dd781ca7efb9" => Some((13, 17)),
+        RAY_BUDGET => Some((4, 9)),
+        RAY_BINS => Some((3, 5)),
+        "6d7fe7745ab9c6d8" => Some((17, 20)),
+        "06bb6e728c7c99bf" => Some((13, 13)),
+        "130d3d04172e5456" => Some((16, 16)),
+        _ => None,
+    }
+}
+fn ray_writer_frame(n: u64) -> bool { matches!(n, 11 | 12) }
+fn ray_band(w: u32, h: u32) -> [u32; 4] {
+    // Keep the entire height of the reflection crop at the tested scale.
+    // A 64x64 square would lose the upper floor at y=168 of 416.
+    let rows = lighting_crop(w, h)[3].min(96);
+    [w / 2 - 32, (h - rows) / 2, 64, rows]
+}
+fn ray_budget_range(slot: u8, entry: u32) -> Option<u64> {
+    match (slot, entry) {
+        (0, 129) => Some(1024), // frame phase at byte 384
+        (1, 0) => Some(64 << 10), // tiles
+        (1, 8) => Some(256 << 10), // bins, never the entire backing allocation
+        _ => None,
+    }
+}
+fn ray_writer_shape(d: &D3D12_RESOURCE_DESC) -> bool {
+    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.DepthOrArraySize == 1
+        && d.SampleDesc.Count == 1 && d.Format == DXGI_FORMAT_R11G11B10_FLOAT
+        && (128..=2048).contains(&d.Width) && (72..=1152).contains(&d.Height)
+}
+fn ray_writer_slot(slot: u8, entry: u32, resource: usize, colour: u64) -> bool {
+    slot == 1 && (20..=26).contains(&entry) && colour != 0 && resource as u64 == colour
+}
+// The lighting PS alternates between two packed specular images. Keep both
+// identities: CPU command-list recording order need not match frame parity.
+static SPECULAR_IMAGES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn remember_specular(resource: usize) {
+    if resource == 0 { return; }
+    let r = resource as u64;
+    for slot in &SPECULAR_IMAGES {
+        match slot.compare_exchange(0, r, Relaxed, Relaxed) {
+            Ok(_) => return,
+            Err(old) if old == r => return,
+            Err(_) => {}
+        }
+    }
+}
+// Hints for metadata only. Never dereference a remembered address. The
+// subsequent comparison uses the resource AND host ID in the copy records.
+static RIDGE_HDR: AtomicU64 = AtomicU64::new(0);
+
+fn hdr_view(hash: &str) -> Option<(u32, bool)> {
+    // slot 1, (entry, writable). The last pass is a reader of the previous
+    // frame's final colour, not another writer.
+    match hash {
+        "f0c91b4d2578f5bf" => Some((7, true)),
+        "348e1e8c414c7eca" => Some((9, true)),
+        "577248728544d74b" => Some((6, true)),
+        "2da4beb386509b77" => Some((1, false)),
+        _ => None,
+    }
+}
+
+// Metadata only. List recording order differs from queue order. Reserve
+// space for new pipelines even when repeated materials fill the first tier.
+const HDR_RUNS: u32 = 2048;
+const HDR_UNIQUE: usize = 512;
+static HDR_SEEN: [Mutex<Vec<usize>>; RIDGE_FRAMES as usize] =
+    [const { Mutex::new(Vec::new()) }; RIDGE_FRAMES as usize];
+static GLASS_FRAME: [AtomicBool; RIDGE_FRAMES as usize] =
+    [const { AtomicBool::new(false) }; RIDGE_FRAMES as usize];
+
+fn hdr_marker(frame: u64, first: u64, count: &[std::sync::atomic::AtomicU32], resource: usize, hdr: u64) -> bool {
+    if resource == 0 || resource as u64 != hdr { return false; }
+    let Some(i) = frame.checked_sub(first).and_then(|i| usize::try_from(i).ok()) else { return false };
+    count.get(i).is_some_and(|n| n.fetch_add(1, Relaxed) < HDR_RUNS)
+}
+
+// Keep intervening draws and dispatches visible in submission order without
+// allocating readback space for each candidate. GPU scheduling means a
+// command may be recorded before the receiver identifies its target.
+static HDR_MARKERS: [std::sync::atomic::AtomicU32; RIDGE_FRAMES as usize] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; RIDGE_FRAMES as usize];
+
+fn hdr_candidate(list: &HostList, p: &HostPipeline, frame: u64, resource: usize, kind: &str) {
+    let first = RIDGE_START.load(Relaxed);
+    let hdr = RIDGE_HDR.load(Relaxed);
+    if resource == 0 || resource as u64 != hdr { return; }
+    let Some(i) = frame.checked_sub(first).filter(|i| *i < RIDGE_FRAMES) else { return };
+    let program = p.stages.iter().map(|s| format!("{}:{}", s.shader.stage, s.shader.hash)).collect::<Vec<_>>().join(",");
+    let list_id = list.id();
+    let note = format!("ridge-hdr-v1 candidate={kind} resource={resource:#x}");
+    let mut pending = lock(&PENDING);
+    let entries = pending.get_or_insert_with(HashMap::new).entry(list_id).or_default();
+    if entries.last().is_some_and(|e| e.record_frame == frame && e.program == program && e.what == note) {
+        return;
+    }
+    if !hdr_marker(frame, first, &HDR_MARKERS, resource, hdr) {
+        let mut seen = lock(&HDR_SEEN[i as usize]);
+        let pipeline = std::ptr::from_ref(p) as usize;
+        if seen.len() >= HDR_UNIQUE || seen.contains(&pipeline) { return; }
+        seen.push(pipeline);
+    }
+    entries.push(Exec {
+        id: NEXT.fetch_add(1, Relaxed), program, what: note, list: list_id,
+        pos: entries.len() as u32, record_frame: frame, toggle: true,
+        submission: 0, in_submission: 0, frame: 0, full: true,
+        copies: Vec::new(), consts: Vec::new(),
+    });
+}
+
+fn ridge_dir() -> Option<&'static PathBuf> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| std::env::var_os("LARP_RIDGE_REPORT").filter(|p| !p.is_empty()).map(PathBuf::from)).as_ref()
+}
+
+fn ridge_name(name: &str) -> String {
+    if config().is_some_and(|c| c.watch.is_empty()) {
+        static STAMP: OnceLock<u128> = OnceLock::new();
+        let stamp = STAMP.get_or_init(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis());
+        format!("ridge-f8-{}-{stamp}-{name}", std::process::id())
+    } else {
+        name.to_owned()
+    }
+}
+
+pub(crate) fn ridge_picture(frame: u64) -> Option<PathBuf> {
+    let first = RIDGE_START.load(Relaxed);
+    if first == u64::MAX || frame.wrapping_sub(first) >= RIDGE_FRAMES || !TOGGLE.load(Relaxed) {
+        return None;
+    }
+    Some(ridge_dir()?.join(ridge_name(&format!("frame-{frame}.png"))))
+}
+
+#[path = "passrec_ngx.rs"]
+mod ngx;
+pub(crate) use ngx::{ngx_after, ngx_before, ridge_recording};
+
+// The facade capture needs each individual blend, including repeated
+// draws with the same pipeline. Bound the work to the scene colour plane.
+fn ridge_scene(d: &D3D12_RESOURCE_DESC) -> bool {
+    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
+        && d.SampleDesc.Count == 1
+        && d.Width >= 960 && d.Height >= 540
+        && d.Width * 10 >= u64::from(d.Height) * 12
+        && d.Width <= u64::from(d.Height) * 3
+}
+
+// Ridge only. Copy the full DSV plane into graphics-queue scratch, then
+// keep a small rectangle. D3D12 forbids a source box on a depth texture.
+const PROBE: &str = "ridge-z";
+const Z_SCRATCH: u64 = 16 << 20;
+// A geometry probe can fill half the pool before the shadow dispatches.
+// Take it once, after the replay frame has had time to retire.
+const SHADOW_FRAME: u64 = 4;
+fn geometry_frame(n: u64) -> bool { n == 13 }
+
+// Learn the actual title resources from the lighting receiver, not the
+// ordinal of an MRT (decals can rebind the same texture to a different RT).
+// These numbers are only compared with live bindings, never dereferenced.
+static RIDGE_G73: AtomicU64 = AtomicU64::new(0);
+static RIDGE_G125: AtomicU64 = AtomicU64::new(0);
+const G73: &str = "ridge-g73";
+const G125: &str = "ridge-g125";
+fn material_frame(n: u64) -> bool { (8..=10).contains(&n) }
+fn material_band(w: u32, h: u32) -> [u32; 4] {
+    // At 1488x832 the alternating rail is at crop x=164..179, y=96..102.
+    // A row occupies precisely one D3D12 pitch. Keep three consecutive
+    // samples away from the full shadow replay and depth capture.
+    [w / 2, h / 2 - 4, 64, 24]
+}
+fn material_label(resource: usize, g73: u64, g125: u64) -> Option<&'static str> {
+    if resource == 0 || g73 == g125 { return None; }
+    if resource as u64 == g73 { Some(G73) }
+    else if resource as u64 == g125 { Some(G125) }
+    else { None }
+}
+fn material_writer(resource: usize) -> Option<(Arc<crate::resource::HostTexture>, String, usize)> {
+    let label = material_label(resource, RIDGE_G73.load(Relaxed), RIDGE_G125.load(Relaxed))?;
+    let tex = crate::resource::host_copy_made(resource as This)?;
+    // SAFETY: the retained texture owns the resource.
+    let d = unsafe { tex.texture.GetDesc() };
+    (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.DepthOrArraySize == 1
+        && d.SampleDesc.Count == 1 && matches!(d.Format.0, 27..=29)
+        && (960..=4096).contains(&d.Width) && (540..=2304).contains(&d.Height)
+        && d.Width * 10 >= u64::from(d.Height) * 12 && d.Width <= u64::from(d.Height) * 3)
+        .then(|| (tex, label.to_owned(), resource))
+}
+
+fn protected_frame(frame: u64, first: u64) -> bool {
+    first != u64::MAX && frame.checked_sub(first) == Some(SHADOW_FRAME)
+}
+
+// Receiver 1cd9. A light's tile can point anywhere in the atlas. Keep two
+// short, consecutive windows away from full replay and the geometry probe.
+fn local_atlas_frame(frame: u64, first: u64) -> bool {
+    matches!(frame.checked_sub(first), Some(1..=3 | 15..=17))
+}
+
+fn local_raw_limit(slot: u8, entry: u32) -> Option<u64> {
+    match (slot, entry) {
+        (0, 27) => Some(12 * 32 * 512), // 12 bitsets of 32 lights
+        (1, 3) => Some(512 * 8),        // int2 offsets, 9-bit index
+        (0, 178) => Some(140),          // columns at +80, packing at +136
+        _ => None,
+    }
+}
+
+fn local_texture(n: &Named) -> bool {
+    n.stage == "pixel" && matches!((n.slot, n.entry), (1, 10) | (0, 121 | 145))
+}
+
+// Keep all 13 slices of the cluster map. Round the central pixel crop
+// outwards to tile boundaries and include a tile of reprojection margin.
+fn local_box(place: &str, d: &D3D12_RESOURCE_DESC) -> Option<[u32; 4]> {
+    if d.SampleDesc.Count != 1 || d.MipLevels == 0
+        || d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) { return None; }
+    let w = u32::try_from(d.Width).ok()?;
+    let h = d.Height;
+    match place {
+        "local pixel t1+10 srv" if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+            && d.Format == DXGI_FORMAT_R32_UINT && d.DepthOrArraySize == 13
+            && (40..=512).contains(&w) && (22..=288).contains(&h) => {
+            let [x,y,a,b] = lighting_crop(w, h);
+            Some([x-1, y-1, a+2, b+2])
+        }
+        "local pixel t0+121 srv" if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            && d.Format == DXGI_FORMAT_R32_UINT && d.DepthOrArraySize == 1
+            && (128..=16384).contains(&w) && (22..=288).contains(&h)
+            && (w * 4).next_multiple_of(256) * h <= 6 << 20 => Some([0,0,w,h]),
+        "local pixel t0+145 srv" if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            && d.Format == DXGI_FORMAT_R8_UINT && d.DepthOrArraySize == 1
+            && (128..=4096).contains(&w) && (128..=4096).contains(&h)
+            && w.next_multiple_of(256) * h <= 6 << 20 => Some([0,0,w,h]),
+        _ => None,
+    }
+}
+
+fn gi_replay_input(slot: u8, entry: u32) -> bool {
+    matches!((slot, entry), (0, 23 | 38 | 80 | 120) | (1, 0 | 2 | 28))
+}
+
+// For a 2D array of one, the stencil plane starts after the depth mips.
+// The temporary footprint description below always has just one mip.
+fn stencil_subresource(d: &D3D12_RESOURCE_DESC) -> Option<u32> {
+    (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.DepthOrArraySize == 1
+        && d.MipLevels != 0 && d.SampleDesc.Count == 1 && matches!(d.Format.0, 19 | 20 | 44 | 45)
+        && d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+        .then_some(u32::from(d.MipLevels))
+}
+
+// Put the semantic name ahead of any aliases before de-duplicating by host.
+fn prioritize_depth(named: &mut [Named], receiver: bool, alpha: bool) {
+    if let Some(i) = named.iter().position(|n| n.slot == 0 &&
+        ((receiver && n.stage == "pixel" && n.entry == 110) ||
+         (alpha && n.stage == "compute" && n.entry == 94))) {
+        named[..=i].rotate_right(1);
+    }
+}
+
+// Keep the two GI writers' bent normal, material, metadata and paired
+// radiance outputs. Walking their entire atlas set exhausts the F8 budget.
+fn gi_probe_view(slot: u8, entry: u32) -> bool {
+    matches!((slot, entry), (0, 100) | (1, 10..=15))
+}
+
+fn bent_probe_view(slot: u8, entry: u32) -> bool {
+    matches!((slot, entry), (0, 48 | 56 | 65 | 94) | (1, 2..=7 | 9))
+}
+
+fn depth_band(w: u32, h: u32) -> [u32; 4] {
+    [w / 2 - 96, h / 2 - 24, 192, 32]
+}
+
+fn geometry_depth(d: &D3D12_RESOURCE_DESC) -> bool {
+    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.DepthOrArraySize == 1
+        && d.SampleDesc.Count == 1 && d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+        && matches!(d.Format.0, 19 | 20 | 39 | 40)
+        && (960..=3072).contains(&d.Width) && (540..=1728).contains(&d.Height)
+        && d.Width * 10 >= u64::from(d.Height) * 14 && d.Width <= u64::from(d.Height) * 3
+}
+
+fn depth_probe(list: &HostList, tex: &crate::resource::HostTexture, mut copy: TexCopy, exec: u64, frame: u64) -> TexCopy {
+    static SCRATCH: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
+    let result = (|| {
+        let ngx = copy.place == "ngx-depth" && copy.state == crate::host::TEXTURE_READ;
+        if list.compute || (!ngx && copy.state != 0x10) { return Err("no graphics depth state"); }
+        let device = &crate::host::host().ok_or("no device")?.device;
+        // SAFETY: subresource zero of a retained, single-sample depth texture.
+        let d = unsafe { tex.texture.GetDesc() };
+        if !geometry_depth(&d) { return Err("unsupported depth"); }
+        let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut bytes = 0;
+        unsafe { device.GetCopyableFootprints(&d, 0, 1, 0, Some(&mut fp), None, None, Some(&mut bytes)) };
+        let pitch = u64::from(fp.Footprint.RowPitch);
+        if fp.Footprint.Format.0 != 39 && fp.Footprint.Format.0 != 41 || bytes == 0
+            || bytes > Z_SCRATCH || pitch < d.Width * 4 || pitch * u64::from(d.Height) > Z_SCRATCH {
+            return Err("unsupported depth plane");
+        }
+        let scratch = SCRATCH.get_or_init(|| buffer(D3D12_HEAP_TYPE_DEFAULT, Z_SCRATCH, D3D12_RESOURCE_STATE_COMMON))
+            .as_ref().ok_or("depth scratch unavailable")?;
+        let [x,y,w,h] = if ngx { lighting_crop(d.Width as u32, d.Height) } else { depth_band(d.Width as u32, d.Height) };
+        copy.boxed = [x,y,w,h];
+        copy.pitch = w * 4;
+        copy.footprint = fp.Footprint.Format.0 as u32;
+        copy.rows = h;
+        let len = u64::from(copy.pitch * h);
+        let (into, offset, dest) = with_alloc(|a| {
+            frame_turn(a, frame);
+            if ngx { ngx::room(a, len)?; } else if a.copies >= 7000 { return Err("depth copy limit"); }
+            let got = alloc(a, len, frame, copy.tail(exec), Some(copy.header()))?;
+            if ngx { a.ngx_bytes += len; } else { a.copies += 1; }
+            a.inputs.remove(&copy.host);
+            Ok(got)
+        })?;
+        let moved = crate::barriers::read_first(&tex.texture, copy.state, true);
+        let l = &list.list;
+        // Only graphics draws on the direct queue use this scratch. Its lifetime
+        // spans submissions. Order each pair of copies even across command lists.
+        use crate::barriers::{wait, Wait, record_textures};
+        wait(list, Wait::CopyBefore);
+        unsafe {
+            if let Some([read, _]) = &moved { record_textures(l, std::slice::from_ref(read)); }
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(scratch),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&tex.texture),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            l.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            if let Some([_, back]) = &moved { record_textures(l, std::slice::from_ref(back)); }
+            wait(list, Wait::CopyAfter);
+            for row in 0..h {
+                let src = u64::from(y+row)*pitch + u64::from(x*4);
+                l.CopyBufferRegion(&into, offset + u64::from(row*copy.pitch), scratch, src, u64::from(copy.pitch));
+            }
+        }
+        wait(list, Wait::CopyAfter);
+        add(at::COPIES, 1);
+        add(at::COPY_BYTES, len);
+        Ok(dest)
+    })();
+    copy.outcome = match result { Ok(d) => Outcome::Copied(d), Err(why) => Outcome::Refused(why) };
+    copy
+}
+
+fn save_programs(p: &HostPipeline) {
+    use std::collections::HashSet;
+    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let Some(dir) = ridge_dir() else { return };
+    for stage in &p.stages {
+        let s = &stage.shader;
+        let name = format!("{}-{}", s.stage, s.hash);
+        if !lock(SEEN.get_or_init(Default::default)).insert(name.clone()) { continue; }
+        let (native, translated) = s.probe_bytes();
+        for (suffix, data) in [("source",Some(native)), ("base-dxil",translated.as_deref())] {
+            if let Some(bytes) = data.filter(|data| !data.is_empty()) {
+                let header = format!("{name} {suffix} {}\n", bytes.len());
+                let mut packet = header.into_bytes();
+                packet.extend_from_slice(bytes);
+                send(Job::Bytes(dir.join(ridge_name("geometry.bin")), packet));
+            }
+        }
+    }
+}
+
+
+// R8 typeless, UNORM or UINT. The lighting pass reads the UNORM view.
+fn ridge_mask(d: &D3D12_RESOURCE_DESC) -> bool {
+    matches!(d.Format.0, 60..=62)
+        && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.SampleDesc.Count == 1 && d.DepthOrArraySize == 1
+        && d.Width >= 960 && d.Height >= 540
+        && d.Width <= 4096 && d.Height <= 2304
+        && d.Width * 10 >= u64::from(d.Height) * 12 && d.Width <= u64::from(d.Height) * 3
+}
+
+fn mask_resource(resource: usize) -> bool {
+    resource != 0 && crate::resource::host_copy_made(resource as This).is_some_and(|t| {
+        // SAFETY: the retained host copy owns the resource.
+        let d = unsafe { t.texture.GetDesc() };
+        let alpha = (d.Format.0 == 34 && resource as u64 == ALPHA_DISTANCE.load(Relaxed))
+            || (d.Format.0 == 42 && resource as u64 == ALPHA_MASK.load(Relaxed));
+        let specular = d.Format.0 == 42 && SPECULAR_IMAGES.iter().any(|slot| slot.load(Relaxed) == resource as u64);
+        ((alpha || specular) && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            && d.SampleDesc.Count == 1 && d.DepthOrArraySize == 1)
+            || ridge_mask(&d) || (resource as u64 == RIDGE_LIGHT_MASK.load(Relaxed)
+            && matches!(d.Format.0, 27..=29) && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            && d.SampleDesc.Count == 1 && d.DepthOrArraySize == 1)
+    })
+}
+
+// Limit table inspection independently of the scene-colour snapshots.
+fn ridge_full(frame: u64, pipeline: usize, target: Option<usize>) -> bool {
+    type Seen = HashMap<(usize, Option<usize>), (u64, u32)>;
+    static SEEN: OnceLock<Mutex<Seen>> = OnceLock::new();
+    let mut seen = lock(SEEN.get_or_init(|| Mutex::new(HashMap::new())));
+    let count = seen.entry((pipeline, target)).or_default();
+    if count.0 < frame { *count = (frame, 0); }
+    count.1 += 1;
+    count.1 <= if target.is_some() { 1 } else { 8 }
 }
 
 /// The watched entry a stage of `p` matches first, and whether any entry it
@@ -415,6 +859,10 @@ struct Alloc {
     /// The frame (at recording) the per-frame caps count.
     frame: u64,
     copies: u32,
+    material_copies: u32,
+    ray_copies: u32,
+    ngx_bytes: u64,
+    local_bytes: u64,
     consts: u32,
     /// Host textures copied as inputs this frame: the execution and place.
     inputs: HashMap<usize, (u64, String)>,
@@ -447,6 +895,10 @@ fn frame_turn(a: &mut Alloc, frame: u64) {
     }
     a.frame = frame;
     a.copies = 0;
+    a.material_copies = 0;
+    a.ray_copies = 0;
+    a.ngx_bytes = 0;
+    a.local_bytes = 0;
     a.consts = 0;
     a.inputs.clear();
     a.dropped_now = false;
@@ -457,6 +909,20 @@ fn seal(a: &mut Alloc) {
     if let Some(c) = a.current.take() {
         a.chunks[c].sealed = Some(crate::queue::presented());
     }
+}
+
+// Optional readbacks must fail before alloc can drop the whole frame.
+fn local_room(a: &Alloc, c: &Config, len: u64) -> Result<(), &'static str> {
+    if len == 0 || len > 6 << 20 || a.local_bytes.saturating_add(len) > 12 << 20 {
+        return Err("local shadow budget");
+    }
+    let fits = a.current.is_some_and(|i| a.chunks[i].used.next_multiple_of(ALIGN) + len <= c.chunk);
+    if !fits && a.chunks.iter().filter(|ch| !ch.busy).take(4).count() < 4 {
+        return Err("local shadow pool reserve");
+    }
+    let pending: u64 = a.chunks.iter().filter(|ch| ch.busy && ch.sealed.is_some()).map(|ch| ch.used).sum();
+    if pending + QUEUED.load(Relaxed) + len > c.backlog { return Err("local shadow backlog"); }
+    Ok(())
 }
 
 fn buffer(kind: D3D12_HEAP_TYPE, size: u64, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
@@ -500,7 +966,10 @@ fn alloc(
         }
         let waiting: u64 = a.chunks.iter().filter(|ch| ch.busy && ch.sealed.is_some()).map(|ch| ch.used).sum();
         let fits = a.current.is_some_and(|i| a.chunks[i].used.next_multiple_of(ALIGN) + len <= c.chunk);
-        let behind = waiting + QUEUED.load(Relaxed) > c.backlog;
+        // Never invalidate the entire replay if a late optional copy does
+        // not fit. Keep the hard pool limit and all GPU retirement checks.
+        let protected = c.watch.is_empty() && protected_frame(record_frame, RIDGE_START.load(Relaxed));
+        let behind = !protected && waiting + QUEUED.load(Relaxed) > c.backlog;
         if !fits {
             seal(a);
             let free = if behind { None } else { a.chunks.iter().position(|ch| !ch.busy) };
@@ -511,7 +980,7 @@ fn alloc(
                     a.current = Some(i);
                 }
                 None => {
-                    drop_frame(a, record_frame);
+                    if !protected { drop_frame(a, record_frame); }
                     return Err(if behind { "the writer was behind" } else { "the pool was empty" });
                 }
             }
@@ -526,6 +995,7 @@ fn alloc(
         ch.entries.push(Entry { offset, len, record_frame, tail, head, ordinal: None, path: None, dropped: false });
         return Ok((ch.buffer.clone(), offset, Dest::Pool { chunk: i, offset }));
     }
+    if c.watch.is_empty() { return Err("outside F8 window"); }
     if a.ring.is_none() && !a.ring_failed {
         a.ring = buffer(D3D12_HEAP_TYPE_DEFAULT, c.ring, D3D12_RESOURCE_STATE_COMMON).map(|buffer| Ring { buffer, cap: c.ring, head: 0 });
         a.ring_failed = a.ring.is_none();
@@ -573,10 +1043,131 @@ pub(crate) struct Named {
 
 /// What [`after`] copies of an execution [`before`] took.
 pub(crate) struct Token {
+    pub(crate) sun: bool,
+    replay: Vec<SunRange>,
+    snapshot: bool,
     list: u64,
     id: u64,
     record_frame: u64,
+    lighting: bool,
     outputs: Vec<(Arc<crate::resource::HostTexture>, String, usize)>,
+}
+
+// F8 only. Record physical GPU buffer contents in the same submission as
+// the associated pass. No CPU pointer dereference or address reconstruction
+// on replay. A rejected range is explicit, never padded or passed as valid.
+struct SunRange {
+    label: String,
+    buffer: ID3D12Resource,
+    offset: u64,
+    bytes: u64,
+}
+
+#[path = "passrec_sun5.rs"]
+mod sun5;
+
+fn sun_pass(hash: &str) -> bool {
+    matches!(hash, "0c028454b58543f0" | "65de113e23fa4fdd" | "ab5455fc6abb804f")
+}
+
+// The original DXIL reads two tables through user dwords 4 and 5. Their
+// static accesses survive in the compact layout even if the current
+// pipeline omitted some of them from plan.named (e.g. promoted constants).
+pub(crate) fn replay_entries(hash: &str) -> &'static [(u8, u32)] {
+    if hash == RAY_BUDGET && RIDGE_START.load(Relaxed) != u64::MAX {
+        return &[(0, 129), (1, 0), (1, 8), (1, 9)];
+    }
+    if hash == RAY_BINS && RIDGE_START.load(Relaxed) != u64::MAX {
+        return &[(1, 3), (1, 4), (1, 5)];
+    }
+    // Let record_views include promoted constants for the pixel receiver.
+    if hash == "1cd9bc634417a981" && RIDGE_START.load(Relaxed) != u64::MAX {
+        return &[(0, 27), (1, 3), (0, 178)];
+    }
+    let tracked = |id: &str| sun_pass(id) || matches!(id, "34fb51b8a0312e82" | "117143a278e9a631");
+    if !tracked(hash) { return &[]; }
+    type Slots = HashMap<&'static str, Vec<(u8, u32)>>;
+    static ENTRIES: OnceLock<Slots> = OnceLock::new();
+    ENTRIES.get_or_init(|| {
+        let mut slots = Slots::new();
+        let manifest = include_str!("../../../profiles/ridge/dispatch/manifest.csv");
+        for line in manifest.lines() {
+            let Some((id, words)) = line.split_once(',') else { continue };
+            if !tracked(id) { continue; }
+            let Some(fields) = words.split(',').nth(3) else { continue };
+            for entry in fields.split(';') {
+                let mut fields = entry.split(':');
+                let slot = match fields.next() { Some("4") => 0, Some("5") => 1, _ => continue };
+                if let Some(k) = fields.next().and_then(|s| s.parse::<u32>().ok()) {
+                    slots.entry(id).or_default().push((slot, k));
+                }
+            }
+        }
+        slots
+    }).get(hash).map_or(&[], Vec::as_slice)
+}
+
+fn sun_bounds(width: u64, offset: u64, bytes: u64) -> bool {
+    bytes > 0 && bytes <= 8 << 20 && offset.checked_add(bytes).is_some_and(|end| end <= width)
+}
+
+fn sun_copy(list: &HostList, id: u64, frame: u64, role: &'static str, range: &SunRange) -> TexCopy {
+    use windows::core::Interface;
+    let len = range.bytes;
+    let n = u32::try_from(len).unwrap_or(u32::MAX);
+    let mut copy = TexCopy {
+        role, place: range.label.clone(), resource: range.offset as usize,
+        host: range.buffer.as_raw() as usize, format: 0, footprint: 0,
+        size: [n,1,1], boxed: [0,0,n,1], pitch: n, rows: 1, state: 0,
+        outcome: Outcome::Refused("invalid or oversized replay buffer"),
+    };
+    // SAFETY: held COM reference; validate both the bound range and physical buffer.
+    let desc = unsafe { range.buffer.GetDesc() };
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || !sun_bounds(desc.Width, range.offset, len) {
+        return copy;
+    }
+    let got = with_alloc(|a| {
+        frame_turn(a, frame);
+        let local = range.label.starts_with("local pixel ");
+        if local { local_room(a, config().ok_or("off")?, len)?; }
+        let got = alloc(a, len, frame, copy.tail(id), Some(copy.header()))?;
+        if local { a.local_bytes += len; }
+        Ok(got)
+    });
+    match got {
+        Ok((dest, at, handle)) => {
+            // SAFETY: both ranges bounded above. Host keeps indirect and bound
+            // resources live through list retirement. Same waits as card_constants.
+            unsafe { list.list.CopyBufferRegion(&dest, at, &range.buffer, range.offset, len) };
+            copy.outcome = Outcome::Copied(handle);
+            add(at::COPIES, 1);
+            add(at::COPY_BYTES, len);
+        }
+        Err(reason) => copy.outcome = Outcome::Refused(reason),
+    }
+    copy
+}
+
+fn sun_batch(list: &HostList, token: &Token, role: &'static str, ranges: &[SunRange]) -> Vec<TexCopy> {
+    if ranges.is_empty() { return Vec::new(); }
+    crate::barriers::wait(list, crate::barriers::Wait::Dump);
+    let copies = ranges.iter().map(|r| sun_copy(list, token.id, token.record_frame, role, r)).collect();
+    crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+    copies
+}
+
+pub(crate) fn sun_arguments(list: &HostList, token: &Token, args: &ID3D12Resource, at: u64,
+    stride: u64, max: u64, counter: Option<(&ID3D12Resource, u64)>) {
+    let mut ranges = vec![SunRange { label: "sun args".into(), buffer: args.clone(),
+        offset: at, bytes: stride.saturating_mul(max) }];
+    if let Some((count, offset)) = counter {
+        ranges.push(SunRange { label: "sun count".into(), buffer: count.clone(), offset, bytes: 4 });
+    }
+    let copies = sun_batch(list, token, "in", &ranges);
+    let mut pending = lock(&PENDING);
+    if let Some(e) = pending.as_mut().and_then(|p| p.get_mut(&token.list)).and_then(|v| v.iter_mut().rev().find(|e| e.id == token.id)) {
+        e.copies.extend(copies);
+    }
 }
 
 /// The texture a view shows: the title's resource and whether it is
@@ -617,12 +1208,130 @@ pub(crate) fn before(
     views: impl FnOnce() -> Vec<Named>,
     targets: &[usize],
     depth: Option<(usize, bool)>,
+    details: impl FnOnce() -> (String, Vec<(u8, u64, u32)>),
 ) -> Option<Token> {
     let c = config()?;
-    let (entry, textures) = watched(p)?;
+    let ridge = c.watch.is_empty();
+    let (entry, textures) = if ridge {
+        if !TOGGLE.load(Relaxed)
+            || (crate::queue::presented() + 1).wrapping_sub(RIDGE_START.load(Relaxed)) >= RIDGE_FRAMES
+        {
+            return None;
+        }
+        (0, true)
+    } else {
+        watched(p)?
+    };
     add(at::WATCHED, 1);
     let record_frame = crate::queue::presented() + 1;
-    let full = {
+    let z_frame = ridge && geometry_frame(record_frame.wrapping_sub(RIDGE_START.load(Relaxed)));
+    let trace_material = ridge && material_frame(record_frame.wrapping_sub(RIDGE_START.load(Relaxed)));
+    let mut writers = Vec::new();
+    if trace_material && !p.compute && !list.compute {
+        writers.extend(targets.iter().copied().filter_map(material_writer));
+    }
+    let probe = if z_frame && !p.compute && !list.compute {
+        depth.filter(|&(r, written)| r != 0 && written).and_then(|(r, _)| {
+            let tex = crate::resource::host_copy_made(r as This)?;
+            // SAFETY: held texture.
+            geometry_depth(&unsafe { tex.texture.GetDesc() }).then_some((r, tex))
+        })
+    } else { None };
+    // An equal-depth material draw can leave the DSV untouched. Track
+    // normal/gloss and motion independently, even with a read-only DSV.
+    let mut surfaces = Vec::new();
+    if z_frame && !p.compute && !list.compute && targets.len() >= 5 {
+        for (i, label) in [(1, "ridge-normal"), (4, "ridge-motion")] {
+            let resource = targets[i];
+            if resource == 0 { continue; }
+            let Some(tex) = crate::resource::host_copy_made(resource as This) else { continue };
+            // SAFETY: held texture. Only take single-sample, 32-bit MRTs.
+            let d = unsafe { tex.texture.GetDesc() };
+            if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.DepthOrArraySize == 1
+                && d.SampleDesc.Count == 1 && d.Width >= 960 && d.Height >= 540
+                && d.Width * 10 >= u64::from(d.Height) * 14 && d.Width <= u64::from(d.Height) * 3
+                && ((i == 1 && matches!(d.Format.0, 27..=29)) || (i == 4 && matches!(d.Format.0, 33 | 34)))
+            {
+                surfaces.push((tex, label.to_owned(), resource));
+            }
+        }
+    }
+    let geometry = probe.is_some() || !surfaces.is_empty();
+    let scene = ridge && targets.first().is_some_and(|&target| {
+        target != 0 && crate::resource::host_copy_made(target as This).is_some_and(|t| {
+            // SAFETY: the host copy holds this texture alive.
+            ridge_scene(&unsafe { t.texture.GetDesc() })
+        })
+    });
+    let bent_probe = ridge && p.compute && p.stages.iter().any(|s| s.shader.hash == "117143a278e9a631");
+    let gi_probe = bent_probe || ridge && p.compute && p.stages.iter().any(|s|
+        matches!(s.shader.hash.as_str(), "2dc364df5d3278b8" | "940c2635dc1312f4"));
+    let sun = ridge && p.compute && p.stages.iter().any(|s| sun_pass(&s.shader.hash));
+    let receiver = ridge && scene && p.stages.iter().any(|s| s.shader.hash == "1cd9bc634417a981");
+    let glass = scene && !geometry && !z_frame && writers.is_empty()
+        && p.stages.iter().any(|s| s.shader.hash == "b37565055f2f7d3b")
+        && GLASS_FRAME.get(record_frame.wrapping_sub(RIDGE_START.load(Relaxed)) as usize)
+            .is_some_and(|used| !used.swap(true, Relaxed));
+    let alpha = ridge && p.compute && p.stages.iter().any(|s| s.shader.hash == "34992f2b65a789a5");
+    let gi = ridge && p.compute && p.stages.iter().any(|s| s.shader.hash == "34fb51b8a0312e82");
+    let reflect = ridge && p.compute && p.stages.iter().any(|s|
+        matches!(s.shader.hash.as_str(), "71883e40620a567a" | "63381c3250b287fa"));
+    let ray = if ridge && p.compute && !z_frame {
+        p.stages.iter().find_map(|s| ray_stage(&s.shader.hash))
+    } else { None };
+    let budget = ray.is_some() && p.stages.iter().any(|s| s.shader.hash == RAY_BUDGET);
+    let bins = ray.is_some() && p.stages.iter().any(|s| s.shader.hash == RAY_BINS);
+    // Per-draw HDR before/after for unrelated draws consumed nearly 2 GiB
+    // over two windows. Keep the receiver's pair and actual mask writers.
+    if scene && !receiver && !glass && !geometry && writers.is_empty() && !targets.iter().copied().any(mask_resource) {
+        hdr_candidate(list, p, record_frame, targets[0], "rt0");
+        return None;
+    }
+    let snapshot = sun && protected_frame(record_frame, RIDGE_START.load(Relaxed));
+    let mask_only = ridge && ray.is_none() && !reflect && !sun && !gi_probe && !geometry && !scene && !p.stages.iter().any(|s| matches!(s.shader.hash.as_str(),
+        "76cf21306691cd0c" | "191ecaed66eea3b1" | "65de113e23fa4fdd" |
+        "17829ac71aab4e8d" | "e8c962358d862e3f" | "577248728544d74b" |
+        "348e1e8c414c7eca" | "2da4beb386509b77" | "f0c91b4d2578f5bf" |
+        "34992f2b65a789a5" | "34fb51b8a0312e82"));
+    // Discover intermediate mask writers only during the bounded F8 window.
+    // Never capture their unrelated descriptor tables or depth surfaces.
+    if z_frame && !geometry && (mask_only || scene && !receiver) { return None; }
+    if mask_only && !glass && !p.compute && writers.is_empty() && !targets.iter().copied().any(mask_resource) {
+        return None;
+    }
+    let mut get_views = Some(views);
+    let mask_views = if mask_only && p.compute {
+        let mut named = get_views.take().unwrap()();
+        let hdr = RIDGE_HDR.load(Relaxed);
+        let colour = if ray_writer_frame(record_frame.wrapping_sub(RIDGE_START.load(Relaxed))) {
+            RAY_COLOUR.load(Relaxed)
+        } else { 0 };
+        let mut candidate = None;
+        named.retain(|n| {
+            let Some((r, true)) = texture_of(&n.view) else { return false };
+            if ray_writer_slot(n.slot, n.entry, r, colour)
+                && !writers.iter().any(|w| w.2 == r)
+                && let Some(tex) = host_texture(r, true)
+                // SAFETY: tex retains the live resource for both copies.
+                && ray_writer_shape(&unsafe { tex.texture.GetDesc() })
+            {
+                writers.push((tex, format!("{RAY_WRITER}t1+{} uav", n.entry), r));
+            }
+            if trace_material && !writers.iter().any(|w| w.2 == r)
+                && let Some(writer) = material_writer(r)
+            {
+                writers.push(writer);
+            }
+            if hdr != 0 && r as u64 == hdr { candidate = Some(r); }
+            mask_resource(r)
+        });
+        if let Some(r) = candidate { hdr_candidate(list, p, record_frame, r, "uav"); }
+        if named.is_empty() && writers.is_empty() { return None; }
+        named
+    } else { Vec::new() };
+    let inspect_views = if geometry || sun || gi || glass || ray.is_some() { true } else if ridge {
+        ridge_full(record_frame, std::ptr::from_ref(p) as usize, targets.first().copied())
+    } else {
         let mut firsts = lock(&FIRSTS);
         if firsts.len() < c.watch.len() {
             firsts.resize(c.watch.len(), (0, 0));
@@ -635,6 +1344,11 @@ pub(crate) fn before(
         f.1 += 1;
         f.1 <= c.first
     };
+    // Keep repeated HDR draws small. Record the entire central arch in
+    // the lighting inputs and outputs, including both sides of reprojection.
+    let lighting = ridge && inspect_views && (!scene ||
+        p.stages.iter().any(|s| s.shader.hash == "1cd9bc634417a981"));
+    let full = scene || inspect_views || !writers.is_empty();
     let id = NEXT.fetch_add(1, Relaxed);
     let list_id = list.id();
     let program = p.stages.iter().map(|s| format!("{}:{}", s.shader.stage, s.shader.hash)).collect::<Vec<_>>().join(",");
@@ -655,12 +1369,227 @@ pub(crate) fn before(
         consts: Vec::new(),
     };
     let mut outputs = Vec::new();
-    if full {
+    let mut replay = Vec::new();
+    // Include repeated draws with the same pipeline. Do not fetch their
+    // descriptor tables, constant buffers or unrelated render targets.
+    if !writers.is_empty() {
+        if writers.iter().any(|w| w.1.starts_with(RAY_WRITER)) {
+            exec.what.push_str(" | ridge-ray-colour-v1");
+        } else {
+            exec.what.push_str(" | ridge-material-v1");
+            save_programs(p);
+        }
+        for (tex, label, resource) in writers {
+            exec.copies.push(texture(list, c, &tex, "in", label.clone(), resource, id, record_frame, true, false, false));
+            outputs.push((tex, label, resource));
+        }
+    }
+    if receiver {
+        let r = targets[0];
+        RIDGE_HDR.store(r as u64, Relaxed);
+        exec.what.push_str(&format!(" | ridge-hdr-v1 receiver={r:#x} {}", p.state.replace(['\n','\r'], " ")));
+    }
+    if geometry {
         add(at::FULL, 1);
-        let named = views();
+        let (state, roots) = details();
+        exec.what.push_str(&format!(" | ridge-geometry {} samples={} sample-mask={:#x} {}",
+            p.state, p.samples, p.sample_mask, state));
+        exec.what = exec.what.replace(['\r', '\n'], " ");
+        save_programs(p);
+        let mut waited = false;
+        let mut seen = Vec::new();
+        for (slot, addr, size) in roots {
+            if seen.len() < 4 && !seen.contains(&addr) {
+                seen.push(addr);
+                constants(list, c, &mut exec, format!("root {slot} cbv"), addr, size, &mut waited);
+            }
+        }
+        for n in get_views.unwrap()() {
+            if seen.len() >= 4 { break; }
+            if let View::Constant(addr, size) = n.view && addr != 0 && size != 0 && !seen.contains(&addr) {
+                seen.push(addr);
+                let place = format!("{} t{}+{} cbv", n.stage, n.slot, n.entry);
+                constants(list, c, &mut exec, place, addr, size, &mut waited);
+            }
+        }
+        if waited { crate::barriers::wait(list, crate::barriers::Wait::CopyAfter); }
+        if let Some((resource, tex)) = probe {
+            surfaces.insert(0, (tex, PROBE.into(), resource));
+        }
+        for (tex, label, resource) in surfaces {
+            exec.copies.push(texture(list, c, &tex, "in", label.clone(), resource, id, record_frame, true, false, false));
+            outputs.push((tex, label, resource));
+        }
+    } else if scene || inspect_views {
+        add(at::FULL, 1);
+        let mut named = if mask_only && !glass { mask_views } else if inspect_views { get_views.unwrap()() } else { Vec::new() };
+        if glass {
+            named.retain(|n| n.stage == "pixel" && matches!((n.slot,n.entry), (1,4|7) | (0,154)));
+            exec.what.push_str(&format!(" | ridge-glass-v2 target={:#x}", targets[0]));
+            for n in &named {
+                if n.slot == 0 && let Some((r,_)) = texture_of(&n.view) {
+                    exec.what.push_str(&format!(" t0+154={r:#x}"));
+                }
+            }
+        }
+        if ridge && p.compute && let Some((entry, write)) = p.stages.iter().find_map(|s| hdr_view(&s.shader.hash))
+            && let Some(n) = named.iter().find(|n| n.slot == 1 && n.entry == entry)
+            && let Some((r, uav)) = texture_of(&n.view) && r != 0 && uav == write
+        {
+            if entry == 7 { RIDGE_HDR.store(r as u64, Relaxed); }
+            exec.what.push_str(&format!(" | ridge-hdr-v1 t1+{entry} resource={r:#x} uav={uav}"));
+        }
+        if reflect {
+            // Only the two reflection programs and their local table. Keep
+            // the normal lighting crop, not the global scene texture table.
+            named.retain(|n| n.slot == 1 && n.entry <= 19);
+            if p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa")
+                && let Some(n) = named.iter().find(|n| n.entry == 8)
+                && let Some((r, false)) = texture_of(&n.view)
+            {
+                RAY_COLOUR.store(r as u64, Relaxed);
+            }
+            exec.what.push_str(" | ridge-specular-v1");
+        }
+        if let Some((lo, hi)) = ray {
+            exec.what.push_str(" | ridge-ray-v1");
+            save_programs(p);
+            named.retain(|n| n.slot == 1 && (lo..=hi).contains(&n.entry)
+                || budget && ray_budget_range(n.slot, n.entry).is_some());
+        }
+        if gi || receiver {
+            for n in &named {
+                if ((gi && n.slot == 1 && n.entry == 19)
+                    || (receiver && n.stage == "pixel" && n.slot == 0 && n.entry == 57))
+                    && let Some((r, _)) = texture_of(&n.view)
+                {
+                    remember_specular(r);
+                }
+            }
+        }
+        if bent_probe {
+            named.retain(|n| bent_probe_view(n.slot, n.entry));
+            prioritize_depth(&mut named, false, true);
+        } else if gi_probe {
+            named.retain(|n| gi_probe_view(n.slot, n.entry));
+        }
+        // The beam lighting mask is RGBA8. Follow only the resource actually
+        // sampled by the lighting PS, not every full-resolution colour buffer.
+        if ridge && scene && p.stages.iter().any(|s| s.shader.hash == "1cd9bc634417a981") {
+            for n in &named {
+                if n.stage == "pixel" && n.slot == 0 && matches!(n.entry, 73 | 101 | 125)
+                    && let Some((r, false)) = texture_of(&n.view) && r != 0
+                {
+                    match n.entry {
+                        73 => RIDGE_G73.store(r as u64, Relaxed),
+                        125 => RIDGE_G125.store(r as u64, Relaxed),
+                        _ => RIDGE_LIGHT_MASK.store(r as u64, Relaxed),
+                    }
+                }
+            }
+        }
         let mut waited = false;
         let mut seen: Vec<(u64, u32)> = Vec::new();
-        for n in &named {
+        if sun || gi || bent_probe || budget || bins || (receiver || glass || alpha) && inspect_views {
+            let (state, roots) = details();
+            let tag = if bins { "ridge-ray-bins-v1" } else if budget { "ridge-ray-budget-v1" } else if bent_probe { "ridge-bent-v1" } else if gi { "ridge-gi-v1" } else if glass || alpha { "ridge-grid-v2" } else { "ridge-shadow-v1" };
+            exec.what.push_str(&format!(" | {tag} full={} {}", u8::from(snapshot), state.replace(['\n','\r'], " ")));
+            if sun || gi || budget {
+                save_programs(p);
+                for (slot, address, size) in roots {
+                    constants(list, c, &mut exec, format!("root {slot} cbv"), address, size, &mut waited);
+                }
+            }
+            // Phase is a per-frame input. A single full snapshot cannot
+            // establish the sampling sequence when the camera is moving.
+            let phase_pass = sun && p.stages.iter().any(|s| s.shader.hash == "65de113e23fa4fdd");
+            for n in &named {
+                if bins {
+                    // Describe the reserved bin range. Never copy the full compacted list.
+                    exec.what.push_str(&format!(" | t{}+{} {:?}", n.slot, n.entry, n.view));
+                    continue;
+                }
+                let phase_input = phase_pass && n.slot == 0 && n.entry == 10;
+                if phase_pass && n.stage == "compute" && n.slot == 0 && n.entry == 68
+                    && let View::Constant(address, size) = n.view
+                {
+                    sun5::capture(list, &mut exec, address, size, &mut waited);
+                }
+                let tile = n.slot == 0 && ((sun && n.entry == 60) || (receiver && n.stage == "pixel" && n.entry == 4));
+                let local = if budget {
+                    ray_budget_range(n.slot, n.entry)
+                } else if glass && n.slot == 1 {
+                    match n.entry { 4 => Some(84), 7 => Some(104), _ => None }
+                } else if alpha && n.stage == "compute" {
+                    match (n.slot, n.entry) {
+                        (0, 129) => Some(544),
+                        // Alpha reconstructs rays from bytes 16..52 and
+                        // scales surface motion from 76..84 in this SRV.
+                        (1, 1) => Some(84),
+                        _ => None,
+                    }
+                } else if receiver && n.stage == "pixel" {
+                    local_raw_limit(n.slot, n.entry)
+                } else { None };
+                // Phase at t1+9 changes every frame. Its lookup table at
+                // t0+48 is large, so only request it on the protected frame.
+                let gi_input = gi && gi_replay_input(n.slot, n.entry)
+                    || bent_probe && ((n.slot, n.entry) == (1, 9)
+                        || (n.slot, n.entry) == (0, 48) && protected_frame(record_frame, RIDGE_START.load(Relaxed)));
+                if !sun && !tile && !gi && !bent_probe && local.is_none() { continue; }
+                exec.what.push_str(&format!(" | {} t{}+{} {:?}", n.stage, n.slot, n.entry, n.view));
+                if matches!(n.view, View::Placed(false, ..)) && crate::texevents::takes(&n.view) {
+                    exec.what.push_str(" [event texture unavailable]");
+                    continue;
+                }
+                if !tile && !snapshot && !gi_input && !phase_input && local.is_none() { continue; }
+                if !n.view.is_buffer() { continue; }
+                let held = match n.view {
+                    View::Constant(address, size) if local.is_some() => {
+                        let len = u64::from(size).min(local.unwrap_or(0));
+                        crate::heapfeed::holding(address, len)
+                            .map(crate::shadow::Found::Shared)
+                            .or_else(|| if budget && len != 0 {
+                                crate::shadow::try_found(address, len).ok().flatten()
+                            } else { None })
+                            .map(|s| (s, address, len))
+                    }
+                    View::Constant(..) => continue,
+                    View::Unordered(..) | View::Placed(true, ..) if local.is_some() && !budget => continue,
+                    _ => crate::descriptor::host::buffer_copy(&n.view),
+                };
+                let Some((s,address,available)) = held else {
+                    exec.what.push_str(" [no GPU range]");
+                    continue;
+                };
+                let bytes = available.min(local.unwrap_or(u64::MAX));
+                if bytes == 0 || s.offset_in(address).is_none() || s.left(address) < bytes {
+                    exec.what.push_str(" [range outside copy]");
+                    continue;
+                }
+                // SAFETY: held buffer. The shadow can be a slice of a larger allocation.
+                let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+                let Some(offset) = s.gpu(address).checked_sub(base) else { continue };
+                let prefix = if local.is_some() { "local" } else { "sun" };
+                let range = SunRange { label: format!("{prefix} {} t{}+{}", n.stage, n.slot, n.entry),
+                    buffer: s.buffer.clone(), offset, bytes };
+                if budget { list.keep(&range.buffer); }
+                if !waited {
+                    crate::barriers::wait(list, crate::barriers::Wait::Dump);
+                    waited = true;
+                }
+                exec.copies.push(sun_copy(list, id, record_frame, "in", &range));
+                if (sun || budget && (n.slot, n.entry) == (1, 8))
+                    && matches!(n.view, View::Unordered(..) | View::Placed(true, ..)) { replay.push(range); }
+            }
+            if sun && !snapshot {
+                named.retain(|n| matches!(n.view, View::Constant(..)) || n.slot == 0 &&
+                    (matches!(n.entry, 62 | 63) || phase_pass && matches!(n.entry, 53 | 55)));
+            }
+        }
+        let trace_constants = !ridge || sun || bent_probe || reflect || p.stages.iter().any(|s|
+            matches!(s.shader.hash.as_str(), "34992f2b65a789a5" | "34fb51b8a0312e82"));
+        for n in named.iter().filter(|_| trace_constants) {
             if let View::Constant(address, size) = n.view
                 && !seen.contains(&(address, size))
             {
@@ -673,7 +1602,22 @@ pub(crate) fn before(
             // The copies' reads done before the execution may write the bytes.
             crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
         }
-        if textures {
+        if textures && !glass {
+            let alpha = ridge && lighting && p.stages.iter().any(|s| s.shader.hash == "34992f2b65a789a5");
+            if alpha {
+                for n in &named {
+                    if n.slot == 1 && matches!(n.entry, 2 | 6)
+                        && let Some((r, false)) = texture_of(&n.view)
+                    {
+                        let slot = if n.entry == 2 { &ALPHA_DISTANCE } else { &ALPHA_MASK };
+                        slot.store(r as u64, Relaxed);
+                    }
+                }
+            }
+            // Name these SRVs before alias deduplication. No other shader
+            // can opt into the non-screen and 3D exceptions below.
+            if receiver { named.sort_by_key(|n| !local_texture(n)); }
+            if receiver || alpha { prioritize_depth(&mut named, receiver, alpha); }
             let mut inputs: Vec<(Arc<crate::resource::HostTexture>, String, usize)> = Vec::new();
             let named_twice = |list: &[(Arc<crate::resource::HostTexture>, String, usize)], tex: &Arc<crate::resource::HostTexture>| {
                 list.iter().any(|t| Arc::ptr_eq(&t.0, tex))
@@ -681,7 +1625,15 @@ pub(crate) fn before(
             for n in &named {
                 let Some((resource, uav)) = texture_of(&n.view) else { continue };
                 let Some(tex) = host_texture(resource, uav) else { continue };
-                let place = format!("{} t{}+{} {}", n.stage, n.slot, n.entry, if uav { "uav" } else { "srv" });
+                let prefix = if receiver && !uav && local_texture(n) { "local " } else { "" };
+                let place = format!("{prefix}{} t{}+{} {}", n.stage, n.slot, n.entry, if uav { "uav" } else { "srv" });
+                // t0+25 (X32_G8) and t0+37 (R32_X8) can share a DSV.
+                // They name different planes. Never label depth as stencil.
+                if (snapshot || gi) && matches!(&n.view, View::Shader(_, Some(desc)) if matches!(desc[0], 22 | 47)) {
+                    exec.copies.push(texture_plane(list, c, &tex, "in", place, resource, id,
+                        record_frame, lighting, false, true, true));
+                    continue;
+                }
                 if !named_twice(&inputs, &tex) {
                     inputs.push((tex.clone(), place.clone(), resource));
                 }
@@ -690,11 +1642,16 @@ pub(crate) fn before(
                 }
             }
             for (i, &t) in targets.iter().enumerate().filter(|(_, t)| **t != 0) {
+                if mask_only && !mask_resource(t) { continue; }
                 if let Some(tex) = crate::resource::host_copy_made(t as This) {
+                    if mask_only || (scene && i == 0) {
+                        let label = format!("target {i}");
+                        exec.copies.push(texture(list, c, &tex, "in", label, t, id, record_frame, lighting, false, false));
+                    }
                     outputs.push((tex, format!("target {i}"), t));
                 }
             }
-            if let Some((d, written)) = depth.filter(|d| d.0 != 0)
+            if let Some((d, written)) = depth.filter(|d| !mask_only && d.0 != 0)
                 && let Some(tex) = crate::resource::host_copy_made(d as This)
             {
                 if written {
@@ -703,8 +1660,23 @@ pub(crate) fn before(
                     inputs.push((tex, "depth (tested)".to_owned(), d));
                 }
             }
+            // Resolve reads hit vectors in ray coordinates, even when the
+            // backing texture is allocated at full screen resolution.
+            let ray_extent = if reflect && p.stages.iter().any(|s| s.shader.hash == "71883e40620a567a") {
+                inputs.iter().find(|t| t.1 == "compute t1+6 srv").map(|t| {
+                    // SAFETY: the inputs retain live textures.
+                    let d = unsafe { t.0.texture.GetDesc() };
+                    (d.Width, d.Height)
+                })
+            } else { None };
             for (tex, place, resource) in inputs {
-                let copy = texture(list, c, &tex, "in", place, resource, id, record_frame);
+                if place == "compute t1+2 srv" && ray_extent.is_some() {
+                    exec.copies.push(texture_source(list, c, &tex.texture, Some(&tex), "in",
+                        place, resource, id, record_frame, lighting, alpha, snapshot, false, ray_extent));
+                    continue;
+                }
+                let gi_whole = gi && matches!(place.as_str(), "compute t0+80 srv" | "compute t0+58 srv" | "compute t1+8 srv");
+                let copy = texture(list, c, &tex, "in", place, resource, id, record_frame, lighting, alpha, snapshot || gi_whole);
                 exec.copies.push(copy);
             }
         }
@@ -716,7 +1688,7 @@ pub(crate) fn before(
     exec.pos = execs.len() as u32;
     execs.push(exec);
     drop(pending);
-    Some(Token { list: list_id, id, record_frame, outputs })
+    Some(Token { list: list_id, id, record_frame, outputs, lighting, sun: sun || budget || bins, replay, snapshot })
 }
 
 /// The title's clear of `resource` on `list` (`what`: its value and
@@ -725,7 +1697,7 @@ pub(crate) fn before(
 /// written by none of them: a clear between two of them is the write the
 /// copies cannot show, and its line places it.
 pub(crate) fn clear(list: &HostList, resource: usize, what: impl FnOnce() -> String) {
-    if config().is_none() {
+    if !on() {
         return;
     }
     let list_id = list.id();
@@ -754,14 +1726,15 @@ pub(crate) fn clear(list: &HostList, resource: usize, what: impl FnOnce() -> Str
 pub(crate) fn after(list: &HostList, token: Option<Token>) {
     let Some(token) = token else { return };
     let Some(c) = config() else { return };
-    if token.outputs.is_empty() {
+    if token.outputs.is_empty() && token.replay.is_empty() {
         return;
     }
-    let copies: Vec<TexCopy> = token
+    let mut copies: Vec<TexCopy> = token
         .outputs
         .iter()
-        .map(|(tex, place, resource)| texture(list, c, tex, "out", place.clone(), *resource, token.id, token.record_frame))
+        .map(|(tex, place, resource)| texture(list, c, tex, "out", place.clone(), *resource, token.id, token.record_frame, token.lighting, false, token.snapshot))
         .collect();
+    copies.extend(sun_batch(list, &token, "out", &token.replay));
     let mut pending = lock(&PENDING);
     if let Some(e) = pending.as_mut().and_then(|p| p.get_mut(&token.list)).and_then(|v| v.iter_mut().rev().find(|e| e.id == token.id)) {
         e.copies.extend(copies);
@@ -796,6 +1769,12 @@ fn crop_box(c: &Config, w: u32, h: u32, block: bool, depth_stencil: bool) -> [u3
     [x, y, bw, bh]
 }
 
+fn lighting_crop(w: u32, h: u32) -> [u32; 4] {
+    // 20% by 20%, normalized across full, half and display resolutions.
+    let (x, y) = (w * 2 / 5, h * 2 / 5);
+    [x, y, w - 2 * x, h - 2 * y]
+}
+
 /// Records a copy of subresource 0 of `tex` (in the layout the list's last
 /// use of it needs, `crate::barriers::read_first`) on `list`, into the
 /// ring or the pool.
@@ -809,10 +1788,30 @@ fn texture(
     resource: usize,
     exec: u64,
     record_frame: u64,
+    lighting: bool,
+    alpha: bool,
+    snapshot: bool,
 ) -> TexCopy {
-    let host = Arc::as_ptr(tex) as usize;
+    texture_plane(list, c, tex, role, place, resource, exec, record_frame, lighting, alpha, snapshot, false)
+}
+
+fn texture_plane(
+    list: &HostList, c: &Config, tex: &Arc<crate::resource::HostTexture>, role: &'static str,
+    place: String, resource: usize, exec: u64, record_frame: u64, lighting: bool,
+    alpha: bool, snapshot: bool, stencil: bool,
+) -> TexCopy {
+    texture_source(list, c, &tex.texture, Some(tex), role, place, resource, exec, record_frame, lighting, alpha, snapshot, stencil, None)
+}
+
+// Only the RR conversion's private reactive mask is not a title texture.
+fn texture_source(
+    list: &HostList, c: &Config, source: &ID3D12Resource, title: Option<&Arc<crate::resource::HostTexture>>,
+    role: &'static str, place: String, resource: usize, exec: u64, record_frame: u64,
+    lighting: bool, alpha: bool, snapshot: bool, stencil: bool, ray_extent: Option<(u64,u32)>,
+) -> TexCopy {
+    let host = title.map_or(resource, |tex| Arc::as_ptr(tex) as usize);
     // SAFETY: a live texture.
-    let d = unsafe { tex.texture.GetDesc() };
+    let d = unsafe { source.GetDesc() };
     let three = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
     let depth = if three { u32::from(d.DepthOrArraySize) } else { 1 };
     let mut copy = TexCopy {
@@ -837,21 +1836,64 @@ fn texture(
     if d.SampleDesc.Count > 1 || d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
         return refuse(copy, "multisampled or a buffer", at::KIND);
     }
-    let Some(state) = list.last_use(tex) else {
-        return refuse(copy, "the list has no use of it", at::STATE);
+    let subresource = if stencil {
+        let Some(index) = stencil_subresource(&d) else {
+            return refuse(copy, "unsupported stencil plane", at::KIND);
+        };
+        index
+    } else { 0 };
+    // Alpha resolve needs its tile map and exposure texel in full. Only its
+    // own depth SRV is allowed to bypass the normal F8 depth exclusion.
+    let auxiliary = alpha && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.DepthOrArraySize == 1 && !compressed(copy.format)
+        && matches!(copy.place.as_str(), "compute t0+86 srv" | "compute t1+3 srv")
+        && d.Width <= 128 && d.Height <= 128;
+    let alpha_depth = alpha && copy.place == "compute t0+94 srv"
+        && d.DepthOrArraySize == 1 && d.Width * u64::from(d.Height) <= 2560 * 1440;
+    let local = if c.watch.is_empty() && lighting && role == "in" && copy.place.starts_with("local pixel ") {
+        let Some(area) = local_box(&copy.place, &d) else {
+            return refuse(copy, "unsupported local shadow view", at::KIND);
+        };
+        if !three && !local_atlas_frame(record_frame, RIDGE_START.load(Relaxed)) {
+            return refuse(copy, "outside local atlas window", at::KIND);
+        }
+        Some(area)
+    } else { None };
+    if snapshot && (three || d.DepthOrArraySize != 1 || d.Width > 8192 || d.Height > 8192) {
+        return refuse(copy, "unsupported shadow extent", at::KIND);
+    }
+    if c.watch.is_empty() && !snapshot && !auxiliary && local.is_none() && (three || compressed(copy.format) || d.Width < 128 || d.Height < 72
+        || d.Width > 4096 || d.Height > 2304 || d.Width * 10 < u64::from(d.Height) * 12
+        || d.Width > u64::from(d.Height) * 3)
+    {
+        return refuse(copy, "not a screen-sized surface", at::KIND);
+    }
+    let ngx = copy.place.starts_with("ngx-") && c.watch.is_empty();
+    let state = match title {
+        Some(tex) => match list.last_use(tex) {
+            Some(s) if (!ngx && local.is_none()) || s == if role == "out" { 8 } else { crate::host::TEXTURE_READ } => s,
+            _ => return refuse(copy, "no matching list state", at::STATE),
+        },
+        None if ngx && matches!(copy.place.as_str(), "ngx-reactive-rr" | "ngx-specmotion-rr") => 0xc0,
+        None => return refuse(copy, "unknown private state", at::STATE),
     };
     copy.state = state;
+    if let Some(tex) = title && c.watch.is_empty()
+        && (copy.place == PROBE || (copy.place == "ngx-depth" && !list.compute && geometry_depth(&d)))
+    {
+        return depth_probe(list, tex, copy, exec, record_frame);
+    }
     let toggle = TOGGLE.load(Relaxed);
     // Copied once a frame as an input, once a session as an asset texture
     // (one the host neither renders to nor writes) in the toggle.
-    let asset = toggle && tex.title_written();
+    let asset = toggle && !c.watch.is_empty() && title.is_some_and(|tex| tex.title_written());
     {
         let earlier = with_alloc(|a| {
             frame_turn(a, record_frame);
             if asset && let Some(s) = a.assets.get(&(resource, host)) {
                 return Some((s.clone(), true));
             }
-            if role == "in" && let Some(s) = a.inputs.get(&host) {
+            if role == "in" && !lighting && !(c.watch.is_empty() && copy.place == "target 0") && let Some(s) = a.inputs.get(&host) {
                 return Some((s.clone(), false));
             }
             None
@@ -866,10 +1908,36 @@ fn texture(
     let depth_stencil = d.Flags.0 as u32 & DEPTH_STENCIL != 0;
     // A depth texture is copied whole (the crop cannot take a box of one):
     // tens of megabytes a copy, left out with `LARP_RECORD_DEPTH=0`.
-    if depth_stencil && !c.depth {
+    let receiver_depth = lighting && c.watch.is_empty() && copy.place == "pixel t0+110 srv"
+        && d.DepthOrArraySize == 1 && d.Width * u64::from(d.Height) <= 2560 * 1440;
+    let ngx_depth = ngx && copy.place == "ngx-depth" && geometry_depth(&d)
+        && d.Width * u64::from(d.Height) <= 1536 * 1024
+        && (7..=11).contains(&record_frame.wrapping_sub(RIDGE_START.load(Relaxed)));
+    if depth_stencil && !c.depth && !alpha_depth && !snapshot && !receiver_depth && !ngx_depth {
         return refuse(copy, "depth textures are left out", at::KIND);
     }
-    copy.boxed = crop_box(c, d.Width as u32, d.Height, compressed(copy.format), depth_stencil);
+    let material = c.watch.is_empty() && matches!(copy.place.as_str(), "ridge-normal" | "ridge-motion");
+    let writer = c.watch.is_empty() && matches!(copy.place.as_str(), G73 | G125);
+    let ray_writer = c.watch.is_empty() && copy.place.starts_with(RAY_WRITER);
+    copy.boxed = if let Some(area) = local {
+        area
+    } else if ray_writer {
+        // One 256-byte pitch per row. Compare only the central screen band.
+        ray_band(d.Width as u32, d.Height)
+    } else if writer {
+        material_band(d.Width as u32, d.Height)
+    } else if material {
+        depth_band(d.Width as u32, d.Height)
+    } else if auxiliary || snapshot {
+        [0, 0, d.Width as u32, d.Height]
+    } else if lighting && !depth_stencil && let Some((w,h)) = ray_extent
+        && w * 2 == d.Width && h * 2 == d.Height {
+        lighting_crop(w as u32, h)
+    } else if lighting && !depth_stencil {
+        lighting_crop(d.Width as u32, d.Height)
+    } else {
+        crop_box(c, d.Width as u32, d.Height, compressed(copy.format), depth_stencil)
+    };
     let whole = copy.boxed == [0, 0, d.Width as u32, d.Height];
     let Some(host_device) = crate::host::host() else {
         return refuse(copy, "no host", at::KIND);
@@ -888,7 +1956,7 @@ fn texture(
     let mut total = 0u64;
     // SAFETY: outputs for one subresource of a description.
     unsafe {
-        host_device.device.GetCopyableFootprints(&shape, 0, 1, 0, Some(&mut fp), Some(&mut rows), Some(&mut row_bytes), Some(&mut total))
+        host_device.device.GetCopyableFootprints(&shape, u32::from(stencil), 1, 0, Some(&mut fp), Some(&mut rows), Some(&mut row_bytes), Some(&mut total))
     };
     if total == 0 || total == u64::MAX || rows == 0 {
         return refuse(copy, "no footprint", at::KIND);
@@ -901,7 +1969,31 @@ fn texture(
     let header = copy.header();
     let got = with_alloc(|a| {
         frame_turn(a, record_frame);
-        if a.copies >= c.copies {
+        // Separate ceiling: at most 48 MiB per recording frame. Optional
+        // probes must not consume the receiver's regular copy quota.
+        if local.is_some() {
+            local_room(a, c, len).map_err(|why| (why, at::ROOM))?;
+        } else if ngx {
+            ngx::room(a, len).map_err(|why| (why, at::ROOM))?;
+        } else if ray_writer {
+            if a.ray_copies >= 512 || len > 24 * 1024 {
+                return Err(("ray writer limit", at::CAP));
+            }
+            if a.current.is_none_or(|i| a.chunks[i].used.next_multiple_of(ALIGN) + len > c.chunk)
+                && a.chunks.iter().filter(|ch| !ch.busy).take(4).count() < 4
+            {
+                return Err(("ray pool reserve", at::ROOM));
+            }
+        } else if writer {
+            if a.material_copies >= 8192 || len > 6144 {
+                return Err(("material copy limit", at::CAP));
+            }
+            if a.current.is_none_or(|i| a.chunks[i].used.next_multiple_of(ALIGN) + len > c.chunk)
+                && a.chunks.iter().filter(|ch| !ch.busy).take(4).count() < 4
+            {
+                return Err(("material pool reserve", at::ROOM));
+            }
+        } else if a.copies >= if material { 7000 } else { c.copies } {
             return Err(("the frame's copies were at the cap", at::CAP));
         }
         let got = alloc(a, len, record_frame, tail, Some(header)).map_err(|why| {
@@ -912,9 +2004,11 @@ fn texture(
             };
             (why, counter)
         })?;
-        a.copies += 1;
+        if local.is_some() { a.local_bytes += len; }
+        else if ngx { a.ngx_bytes += len; } else if ray_writer { a.ray_copies += 1; }
+        else if writer { a.material_copies += 1; } else { a.copies += 1; }
         // An input is copied again after a watched execution wrote it.
-        if role == "in" {
+        if role == "in" && !lighting {
             a.inputs.insert(host, (exec, copy.place.clone()));
         } else {
             a.inputs.remove(&host);
@@ -940,7 +2034,14 @@ fn texture(
     let l = &list.list;
     // Where the title's use that is recorded has it in a layout a copy
     // does not read, there and back around the copy.
-    let moved = crate::barriers::read_first(&tex.texture, state, depth_stencil);
+    let moved = if title.is_none() {
+        // rr::convert::record returns its own mask to SHADER_RESOURCE.
+        // Unlike a title SRV it is not widened to GENERIC_READ.
+        let layout = crate::barriers::srv_to_uav_around(source)[0].layout[0];
+        Some(crate::barriers::around(source, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE))
+    } else {
+        crate::barriers::read_first(source, state, depth_stencil)
+    };
     // SAFETY: an open list; live resources; the destination range is the
     // copy's own (`alloc`), the box inside the subresource.
     unsafe {
@@ -953,9 +2054,9 @@ fn texture(
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: std::mem::transmute_copy(&tex.texture),
+            pResource: std::mem::transmute_copy(source),
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
         };
         let source_box = if whole { None } else { Some(&boxed as *const D3D12_BOX) };
         l.CopyTextureRegion(&to, 0, 0, 0, &from, source_box);
@@ -975,7 +2076,8 @@ fn texture(
 fn constants(list: &HostList, c: &Config, exec: &mut Exec, place: String, address: u64, size: u32, waited: &mut bool) {
     let fits = with_alloc(|a| {
         frame_turn(a, exec.record_frame);
-        if a.consts >= c.consts {
+        let cap = if c.watch.is_empty() && exec.what.contains(" | ridge-geometry ") { 6000 } else { c.consts };
+        if a.consts >= cap {
             return false;
         }
         a.consts += 1;
@@ -1032,7 +2134,7 @@ static IN_SUBMISSION: Mutex<(u64, u32)> = Mutex::new((0, 0));
 /// At the submission of `list` (its steps, `crate::host`): its watched
 /// executions get their submission and frame, their constants' bytes now.
 pub(crate) fn submitted(list: &HostList) {
-    if !on() {
+    if !available() {
         return;
     }
     let ordinal = crate::host::started();
@@ -1153,6 +2255,7 @@ static SAVES: Mutex<Saves> = Mutex::new(Saves { written: 0, armed_at: 0 });
 /// ordinals, the flash detector, the keys, a save, the toggle's frames.
 pub(crate) fn presented(frame: u64) {
     let Some(c) = config() else { return };
+    if c.watch.is_empty() && !TOGGLE.load(Relaxed) && !TOGGLE_ASKED.load(Relaxed) { return; }
     let host_present = crate::host::started();
     {
         let mut frames = lock(&FRAMES);
@@ -1194,7 +2297,10 @@ pub(crate) fn presented(frame: u64) {
     if TOGGLE.load(Relaxed) {
         close_toggle_frames(frame);
         let written = SESSION_WRITTEN.load(Relaxed);
-        if written > c.session_cap {
+        // Close after the last recorded lists have had time to reach submit.
+        if c.watch.is_empty() && frame.saturating_sub(RIDGE_START.load(Relaxed)) >= RIDGE_FRAMES + 2 {
+            toggle_off(frame, "Ridge F8 window complete");
+        } else if written > c.session_cap {
             toggle_off(frame, "the session's bytes on disk reached LARP_RECORD_TOGGLE_GB");
         }
     }
@@ -1233,6 +2339,7 @@ fn base() -> PathBuf {
 // The writer
 
 enum Job {
+    Bytes(PathBuf, Vec<u8>),
     /// A file: an optional PRB1 header, then the bytes.
     Write(PathBuf, Option<[u32; 5]>, Vec<u8>),
     Append(PathBuf, String),
@@ -1252,7 +2359,7 @@ fn writer() -> &'static Mutex<std::sync::mpsc::Sender<Job>> {
 
 fn send(job: Job) {
     let bytes = match &job {
-        Job::Write(_, _, b) => b.len() as u64,
+        Job::Bytes(_, b) | Job::Write(_, _, b) => b.len() as u64,
         Job::Append(_, t) => t.len() as u64,
     };
     QUEUED.fetch_add(bytes, Relaxed);
@@ -1300,6 +2407,13 @@ fn append(path: &Path, text: &str) {
 /// kept waiting behind the chunks of the frames before it.
 fn write_loop(receive: &std::sync::mpsc::Receiver<Job>) {
     let run = |job: Job| match job {
+        Job::Bytes(path, bytes) => {
+            use std::io::Write;
+            if let Err(e) = std::fs::OpenOptions::new().create(true).append(true).open(path).and_then(|mut f| f.write_all(&bytes)) {
+                tracing::warn!(error = %e, "F8 geometry archive");
+            }
+            QUEUED.fetch_sub(bytes.len() as u64, Relaxed);
+        }
         Job::Write(path, head, bytes) => {
             write_file(&path, head, &bytes);
             QUEUED.fetch_sub(bytes.len() as u64, Relaxed);
@@ -1359,7 +2473,7 @@ fn write_chunks() {
         let range = D3D12_RANGE { Begin: 0, End: used as usize };
         // SAFETY: a read-back buffer whose copies have run.
         let mapped = unsafe { buffer.Map(0, Some(&range), Some(&mut data)) }.is_ok() && !data.is_null();
-        let pack = format!("pack-{}.bin", PACKS.fetch_add(1, Relaxed));
+        let pack = ridge_name(&format!("pack-{}.bin", PACKS.fetch_add(1, Relaxed)));
         let mut lines = String::new();
         let mut folder = None;
         for e in &entries {
@@ -1380,7 +2494,7 @@ fn write_chunks() {
             // SAFETY: the mapped range (a line was written only if mapped).
             let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), used as usize) };
             if write_file(&folder.join(&pack), None, bytes) > 0 {
-                append(&folder.join("packs.txt"), &lines);
+                append(&folder.join(ridge_name("packs.txt")), &lines);
             }
         }
         if mapped {
@@ -1551,7 +2665,7 @@ fn read_back(ring: &ID3D12Resource, reads: &[(u64, u64, PathBuf, Option<[u32; 5]
 /// `packs.txt` as a chunk's copies are ([`write_chunks`]).
 fn constant_files(folder: &Path, f: &Frame) {
     use std::fmt::Write;
-    let pack = format!("f{}-consts.bin", f.frame);
+    let pack = ridge_name(&format!("f{}-consts.bin", f.frame));
     let (mut bytes, mut lines) = (Vec::new(), String::new());
     let mut put = |name: String, b: &[u8]| {
         let _ = writeln!(lines, "{name} {pack} {} {}", bytes.len(), b.len());
@@ -1569,7 +2683,7 @@ fn constant_files(folder: &Path, f: &Frame) {
     }
     if !bytes.is_empty() {
         send(Job::Write(folder.join(&pack), None, bytes));
-        send(Job::Append(folder.join("packs.txt"), lines));
+        send(Job::Append(folder.join(ridge_name("packs.txt")), lines));
     }
 }
 
@@ -1714,7 +2828,12 @@ fn session_folder() -> Option<PathBuf> {
 
 fn toggle_on(c: &Config, frame: u64) {
     let first = frame + 1;
-    let folder = base().join(format!("record-toggle-{first}"));
+    let folder = if c.watch.is_empty() {
+        let Some(dir) = ridge_dir() else { return };
+        dir.clone()
+    } else {
+        base().join(format!("record-toggle-{first}"))
+    };
     if let Err(e) = std::fs::create_dir_all(&folder) {
         tracing::warn!(error = %e, folder = %folder.display(), "pass recorder: no folder for continuous recording");
         return;
@@ -1738,7 +2857,24 @@ fn toggle_on(c: &Config, frame: u64) {
     }
     SESSION_WRITTEN.store(0, Relaxed);
     let header = index_text(&[], "continuous recording", &format!("from frame {first}"), None, &[]);
-    send(Job::Write(folder.join("index.txt"), None, header.into_bytes()));
+    if c.watch.is_empty() {
+        RIDGE_LIGHT_MASK.store(0, Relaxed);
+        ALPHA_DISTANCE.store(0, Relaxed);
+        ALPHA_MASK.store(0, Relaxed);
+        RAY_COLOUR.store(0, Relaxed);
+        for slot in &SPECULAR_IMAGES { slot.store(0, Relaxed); }
+        RIDGE_G73.store(0, Relaxed);
+        RIDGE_G125.store(0, Relaxed);
+        RIDGE_HDR.store(0, Relaxed);
+        for n in &HDR_MARKERS { n.store(0, Relaxed); }
+        for n in &HDR_SEEN { lock(n).clear(); }
+        for n in &GLASS_FRAME { n.store(false, Relaxed); }
+        RIDGE_START.store(first, Relaxed);
+        tracing::info!(first, frames = RIDGE_FRAMES, "Ridge F8 capture started: shadow replay + receiver HDR + GI + late geometry");
+        send(Job::Append(folder.join(ridge_name("index.txt")), header));
+    } else {
+        send(Job::Write(folder.join("index.txt"), None, header.into_bytes()));
+    }
     *lock(&SESSION) = Some(Session { folder: folder.clone(), first });
     // Writer started before any chunk is sealed.
     let _ = writer();
@@ -1751,6 +2887,9 @@ fn toggle_on(c: &Config, frame: u64) {
 }
 
 fn toggle_off(frame: u64, why: &str) {
+    if RIDGE_START.swap(u64::MAX, Relaxed) != u64::MAX {
+        tracing::info!(frame, why, "Ridge F8 capture stopped, draining writer");
+    }
     TOGGLE.store(false, Relaxed);
     with_alloc(seal);
     // The frames left: closed as they are (their executions were recorded
@@ -1783,7 +2922,7 @@ fn close_toggle_frames(upto: u64) {
     add(at::TOGGLE_FRAMES, closing.len() as u64);
     let dropped = with_alloc(|a| a.dropped.clone());
     let text = index_text(&closing, "", "", None, &dropped);
-    send(Job::Append(folder.join("index.txt"), text));
+    send(Job::Append(folder.join(ridge_name("index.txt")), text));
     for f in &closing {
         constant_files(&folder, f);
     }
@@ -2078,4 +3217,259 @@ pub(crate) fn line(frames: f64) {
         (QUEUED.load(Relaxed) + waiting) as f64 / f64::from(1 << 20),
         f(at::LOST),
     );
+}
+
+#[cfg(test)]
+mod ridge_tests {
+    use super::*;
+    #[test]
+    fn ray_origin_limits_and_identity() {
+        assert_eq!((0..RIDGE_FRAMES).filter(|n| ray_writer_frame(*n)).collect::<Vec<_>>(), [11,12]);
+        assert_eq!(ray_stage(RAY_BUDGET), Some((4,9)));
+        assert_eq!(ray_stage("63381c3250b287fa"), None);
+        assert_eq!(ray_budget_range(0,129), Some(1024));
+        assert_eq!(ray_budget_range(1,8), Some(262144));
+        assert_eq!(ray_budget_range(1,9), None);
+        assert!(!ray_writer_slot(1,22,0,0));
+        assert!(!ray_writer_slot(0,22,2,2));
+        assert!(!ray_writer_slot(1,22,1,2));
+        assert!(!ray_writer_slot(1,19,2,2));
+        assert!(ray_writer_slot(1,26,2,2));
+        let mut d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 744, Height: 416,
+            DepthOrArraySize: 1, Format: DXGI_FORMAT_R11G11B10_FLOAT, ..Default::default()
+        };
+        d.SampleDesc.Count = 1;
+        assert!(ray_writer_shape(&d));
+        assert_eq!(ray_band(744,416), [340,166,64,84]);
+        for (w,h) in [(128,72),(744,416),(960,540),(2048,1152)] {
+            let [x,y,a,b] = ray_band(w,h);
+            assert!(x+a <= w && y+b <= h && b*256 <= 24*1024);
+        }
+        d.DepthOrArraySize = 2;
+        assert!(!ray_writer_shape(&d));
+        d.DepthOrArraySize = 1;
+        d.Format = DXGI_FORMAT_R32_FLOAT;
+        assert!(!ray_writer_shape(&d));
+    }
+    #[test]
+    fn local_shadow_capture_windows_and_slots() {
+        let first = 3279;
+        let frames: Vec<_> = (0..RIDGE_FRAMES).filter(|n| local_atlas_frame(first+n, first)).collect();
+        assert_eq!(frames, [1,2,3,15,16,17]);
+        assert!(!local_atlas_frame(first-1, first));
+        assert!(!local_atlas_frame(first, u64::MAX));
+        assert_eq!(local_raw_limit(0,27), Some(196608));
+        assert_eq!(local_raw_limit(1,3), Some(4096));
+        assert_eq!(local_raw_limit(0,178), Some(140));
+        assert_eq!(local_raw_limit(1,178), None);
+        assert_eq!(local_raw_limit(0,145), None);
+        let entry = |stage, slot, entry| Named { stage, slot, entry, view: View::Shader(1, None) };
+        assert!(local_texture(&entry("pixel",1,10)));
+        assert!(local_texture(&entry("pixel",0,121)));
+        assert!(local_texture(&entry("pixel",0,145)));
+        assert!(!local_texture(&entry("compute",1,10)));
+        assert!(!local_texture(&entry("pixel",0,10)));
+    }
+
+    #[test]
+    fn local_shadow_capture_shapes_and_limits() {
+        let mut d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            Format: DXGI_FORMAT_R32_UINT, Width: 186, Height: 104,
+            DepthOrArraySize: 13, MipLevels: 1, ..Default::default()
+        };
+        d.SampleDesc.Count = 1;
+        let cluster = "local pixel t1+10 srv";
+        let table = "local pixel t0+121 srv";
+        let atlas = "local pixel t0+145 srv";
+        assert_eq!(local_box(cluster, &d), Some([73,40,40,24]));
+        assert!(local_box(table, &d).is_none());
+        assert!(local_box("pixel t1+10 srv", &d).is_none());
+        d.DepthOrArraySize = 12;
+        assert!(local_box(cluster, &d).is_none());
+        d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        d.DepthOrArraySize = 1;
+        d.Width = 8928;
+        assert_eq!(local_box(table, &d), Some([0,0,8928,104]));
+        assert!(local_box(cluster, &d).is_none());
+        d.Height = 288;
+        assert!(local_box(table, &d).is_none());
+        d.Width = 2048;
+        d.Height = 2432;
+        assert!(local_box(atlas, &d).is_none());
+        d.Format = DXGI_FORMAT_R8_UINT;
+        assert_eq!(local_box(atlas, &d), Some([0,0,2048,2432]));
+        d.SampleDesc.Count = 2;
+        assert!(local_box(atlas, &d).is_none());
+        let c = ridge_config();
+        let a = Alloc::default();
+        assert_eq!(local_room(&a, &c, 1), Err("local shadow pool reserve"));
+        assert_eq!(local_room(&a, &c, (6 << 20)+1), Err("local shadow budget"));
+        let a = Alloc { local_bytes: 12 << 20, ..Default::default() };
+        assert_eq!(local_room(&a, &c, 1), Err("local shadow budget"));
+    }
+
+    #[test]
+    fn replay_hdr_tracks_only_the_chain_and_bounds_markers() {
+        assert!(bent_probe_view(1, 9));
+        assert!(replay_entries("117143a278e9a631").contains(&(0,48)));
+        assert!(bent_probe_view(0, 94) && bent_probe_view(0, 65));
+        assert!((2..=7).all(|k| bent_probe_view(1, k)));
+        assert!(!bent_probe_view(0, 7) && !bent_probe_view(1, 8));
+        assert_eq!(hdr_view("f0c91b4d2578f5bf"), Some((7, true)));
+        assert_eq!(hdr_view("2da4beb386509b77"), Some((1, false)));
+        assert_eq!(hdr_view("65de113e23fa4fdd"), None);
+        let counts = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+        assert!(!hdr_marker(3, 4, &counts, 1, 1));
+        assert!(!hdr_marker(4, 4, &counts, 0, 0));
+        assert!(!hdr_marker(4, 4, &counts, 2, 1));
+        assert_eq!((0..HDR_RUNS+1).filter(|_| hdr_marker(4, 4, &counts, 1, 1)).count() as u32, HDR_RUNS);
+        assert!(hdr_marker(5, 4, &counts, 1, 1));
+        assert!(!hdr_marker(6, 4, &counts, 1, 1));
+    }
+    #[test]
+    fn replay_keeps_semantic_depth_before_aliases() {
+        let entry = |stage, slot, entry| Named { stage, slot, entry, view: View::Shader(1, None) };
+        let mut views = [entry("pixel",0,54), entry("vertex",0,110), entry("pixel",1,110), entry("pixel",0,110)];
+        prioritize_depth(&mut views, true, false);
+        assert_eq!((views[0].stage, views[0].slot, views[0].entry), ("pixel", 0, 110));
+        assert_eq!(views[1].entry, 54);
+        let mut alpha = [entry("compute",0,23), entry("compute",0,94)];
+        prioritize_depth(&mut alpha, false, true);
+        assert_eq!(alpha[0].entry, 94);
+    }
+
+    #[test]
+    fn replay_stencil_is_a_separate_subresource() {
+        let mut d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            Format: DXGI_FORMAT_R32G8X24_TYPELESS, DepthOrArraySize: 1, MipLevels: 3, ..Default::default()
+        };
+        d.SampleDesc.Count = 1;
+        assert_eq!(stencil_subresource(&d), Some(3));
+        d.DepthOrArraySize = 2;
+        assert_eq!(stencil_subresource(&d), None);
+        d.DepthOrArraySize = 1;
+        d.Format = DXGI_FORMAT_D32_FLOAT;
+        assert_eq!(stencil_subresource(&d), None);
+    }
+
+    #[test]
+    fn replay_schedule_rearms_and_keeps_gi_and_shadow_slots() {
+        for start in [2675,3575] {
+            let protected: Vec<_> = (0..RIDGE_FRAMES).filter(|n| protected_frame(start + n, start)).collect();
+            assert_eq!(protected, [4]);
+            assert!((0..RIDGE_FRAMES).filter(|&n| geometry_frame(n)).all(|n| n > SHADOW_FRAME));
+        }
+        assert!(!protected_frame(3, u64::MAX));
+        assert!(!protected_frame(3, 5));
+        for id in ["65de113e23fa4fdd", "ab5455fc6abb804f"] {
+            for key in [(0, 25), (0, 37), (0, 68), (1, 6), (1, 9)] {
+                assert!(replay_entries(id).contains(&key));
+            }
+        }
+        assert!(replay_entries("0c028454b58543f0").contains(&(0,70)));
+        for key in [(0,23), (0,38), (0,80), (0,120), (1,0), (1,2), (1,28)] {
+            assert!(replay_entries("34fb51b8a0312e82").contains(&key));
+            assert!(gi_replay_input(key.0, key.1));
+        }
+        assert!(replay_entries("unknown").is_empty());
+    }
+
+    #[test]
+    fn lighting_crop_contains_upper_beam_and_centre() {
+        for (w, h) in [(2560,1440), (1488,832), (744,416), (186,104)] {
+            let [x,y,bw,bh] = lighting_crop(w,h);
+            assert!(x <= 1175*w/2560 && y <= 604*h/1440);
+            assert!(x+bw >= (1521*w+2559)/2560 && y+bh > h/2);
+            assert_eq!((2*x+bw, 2*y+bh), (w,h));
+        }
+    }
+    #[test]
+    fn material_capture_bounds() {
+        assert_eq!((0..RIDGE_FRAMES).filter(|&n| material_frame(n)).collect::<Vec<_>>(), [8, 9, 10]);
+        assert_eq!(material_band(1488, 832), [744, 412, 64, 24]);
+        assert_eq!(material_label(73, 73, 125), Some(G73));
+        assert_eq!(material_label(125, 73, 125), Some(G125));
+        assert_eq!(material_label(0, 0, 125), None);
+        assert_eq!(material_label(10, 10, 10), None);
+        assert_eq!(material_label(94, 73, 125), None);
+    }
+
+    #[test]
+    fn geometry_windows_and_bounds() {
+        assert!(sun_pass("65de113e23fa4fdd") && !sun_pass("1cd9bc634417a981"));
+        assert!(sun_bounds(1024, 1012, 12));
+        assert!(!sun_bounds(1024, 1013, 12) && !sun_bounds(1024, 0, 0));
+        assert!(!sun_bounds(u64::MAX, u64::MAX, 1));
+        assert!(!sun_bounds(1 << 30, 0, (8 << 20) + 1));
+        assert!(gi_probe_view(0, 100));
+        assert_eq!((0..32).filter(|&i| gi_probe_view(1, i)).collect::<Vec<_>>(), [10,11,12,13,14,15]);
+        assert!(!gi_probe_view(0, 12) && !gi_probe_view(2, 11));
+        assert_eq!((0..RIDGE_FRAMES).filter(|&n| geometry_frame(n)).collect::<Vec<_>>(), [13]);
+        for (w, h) in [(960,540),(1488,832),(2560,1440),(3072,1728)] {
+            let [x,y,a,b] = depth_band(w,h);
+            assert!(x+a<=w && y+b<=h && x<=w/2 && x+a>w/2 && y<=h/2 && y+b>h/2);
+            assert_eq!(a*4 % 256, 0);
+        }
+    }
+
+    #[test]
+    fn ridge_selects_scene_colour_only() {
+        let mut d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+            Width: 1488, Height: 832, ..Default::default()
+        };
+        d.SampleDesc.Count = 1;
+        assert!(ridge_scene(&d));
+        d.Width = 744;
+        d.Height = 416;
+        assert!(!ridge_scene(&d));
+        d.Width = 1488;
+        d.Height = 832;
+        d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        assert!(!ridge_scene(&d));
+    }
+
+    #[test]
+    fn ridge_mask_filters_formats_and_sizes() {
+        let mut d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: DXGI_FORMAT_R8_UNORM, Width: 1488, Height: 832,
+            DepthOrArraySize: 1, ..Default::default()
+        };
+        d.SampleDesc.Count = 1;
+        assert!(ridge_mask(&d));
+        d.Height = 416;
+        assert!(!ridge_mask(&d));
+        d.Height = 832;
+        d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        assert!(!ridge_mask(&d));
+    }
+
+    #[test]
+    fn ridge_limits_are_per_frame_and_target() {
+        let p = usize::MAX;
+        assert!(ridge_full(10, p, Some(1)));
+        assert!(!ridge_full(10, p, Some(1)));
+        assert!(ridge_full(10, p, Some(2)));
+        assert!(ridge_full(11, p, Some(1)));
+        for _ in 0..8 {
+            assert!(ridge_full(10, p, None));
+        }
+        assert!(!ridge_full(10, p, None));
+        assert!(ridge_full(11, p, None));
+    }
+
+    #[test]
+    fn ridge_crop_follows_the_image_centre() {
+        let c = ridge_config();
+        for (w, h) in [(2560, 1440), (1488, 832), (744, 416), (372, 208)] {
+            let [x, y, dx, dy] = crop_box(&c, w, h, false, false);
+            assert!((2 * x + dx).abs_diff(w) <= 2 && (2 * y + dy).abs_diff(h) <= 2);
+            assert!(dx <= 128 && dy <= 101);
+        }
+    }
 }

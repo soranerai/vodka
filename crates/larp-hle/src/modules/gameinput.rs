@@ -400,7 +400,7 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     const KEYS: [u8; 2] = [0x75, 0x77];
     static HELD: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
-    let taken = [true, larp_gpu::passrec::on()];
+    let taken = [true, larp_gpu::passrec::available()];
     for (i, key) in KEYS.into_iter().enumerate() {
         if !taken[i] {
             continue;
