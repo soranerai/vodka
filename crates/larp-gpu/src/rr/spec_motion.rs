@@ -241,7 +241,8 @@ pub(crate) fn publish_phase(list: &HostList, tag: &[u32], keys: [Option<usize>; 
     {
         return None;
     }
-    #[cfg(feature = "diagnostics")]
+    // The phase pass samples both resources. Keep the same state guard
+    // even when F8 recording is compiled out.
     if [&rays, &mask]
         .iter()
         .any(|v| list.last_use(v).is_some_and(|s| s & 0x40 == 0))

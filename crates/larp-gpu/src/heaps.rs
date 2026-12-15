@@ -168,7 +168,15 @@ fn heap_size_of(kind: Kind) -> u64 {
     } else {
         None
     };
-    selected_heap_size(kind, heap_size, card)
+    // Keep the 4 MiB fixed tile policy and all explicit sizes. Smaller
+    // DEFAULT heaps strand less memory behind a few long-lived pieces.
+    selected_heap_size(kind, || {
+        if kind == Kind::Card && crate::host::ridge_compact_card() {
+            SMALL_CARD_HEAP
+        } else {
+            heap_size()
+        }
+    }, card)
 }
 
 impl Kind {
@@ -262,6 +270,11 @@ static LOW_RAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 
 pub(crate) fn low_ram() -> bool {
     LOW_RAM.load(Ordering::Relaxed)
+}
+
+/// The same hard floor used to release the last empty UPLOAD heap.
+pub(crate) fn critical_upload_pressure() -> bool {
+    UPLOAD_SPARES.load(Ordering::Relaxed) == 0
 }
 
 // Adapted from JamesCicada's #1675. The arena and upload reserve share
@@ -685,6 +698,17 @@ mod tests {
             Some(3)
         });
         assert_eq!(result, Some(3));
+    }
+
+    #[test]
+    fn low_ram_preserves_last_upload_spare_until_critical() {
+        let gib = 1u64 << 30;
+        let soft = Some((gib + gib / 2, 4 * gib));
+        assert!(ram_pressure(false, soft));
+        assert_eq!(upload_spares(true, soft, None, UPLOAD_LIMIT), 1);
+        assert_eq!(upload_spares(true, Some((gib - 1, 4 * gib)), None, 1), 0);
+        assert_eq!(upload_spares(false, None, Some([0, 0, 4 * gib, 3 * gib + 1]), 1), 0);
+        assert_eq!(upload_spares(false, Some((4 * gib, 4 * gib)), None, 0), UPLOAD_LIMIT);
     }
 
     #[test]

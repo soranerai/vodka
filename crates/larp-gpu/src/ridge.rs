@@ -10,7 +10,10 @@ static FIRST: AtomicU64 = AtomicU64::new(1);
 #[inline]
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_RIDGE_TRACE").as_deref()==Ok("1"))
+    // A launcher or inherited environment must never opt a gameplay build
+    // into the ABBA sampling windows, GPU timestamps or CSV reporting.
+    cfg!(feature = "diagnostics")
+        && *ON.get_or_init(|| std::env::var("LARP_RIDGE_TRACE").as_deref()==Ok("1"))
 }
 #[inline]
 pub(crate) fn seq() -> u64 { SEQ.load(Relaxed) }
@@ -74,6 +77,16 @@ pub(crate) fn report(frames:u32,draws:f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ridge_sampling_requires_diagnostics_and_trace() {
+        let requested = std::env::var("LARP_RIDGE_TRACE").as_deref() == Ok("1");
+        assert_eq!(enabled(), cfg!(feature = "diagnostics") && requested);
+        if !cfg!(feature = "diagnostics") {
+            assert!(!measuring() && !sample_gpu());
+            assert!(!crate::host::prep_trace_enabled());
+        }
+    }
+
     #[test]
     fn ridge_abba_has_balanced_windows() {
         for c in 0..15 {

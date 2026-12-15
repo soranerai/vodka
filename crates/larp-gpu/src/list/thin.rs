@@ -525,6 +525,9 @@ fn handoff(
 /// Optional per-submission wall times. Worker activity can overlap every
 /// interval. This cannot by itself attribute time to the GPU or driver.
 fn trace_us() -> u64 {
+    if !cfg!(feature = "diagnostics") {
+        return 0;
+    }
     static US: OnceLock<u64> = OnceLock::new();
     *US.get_or_init(|| {
         std::env::var("LARP_THIN_TRACE_MS")

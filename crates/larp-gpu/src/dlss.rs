@@ -1748,8 +1748,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
     let title_mask = resource(MASK_OFFSET);
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
+    // The RR guide uses the title's original projection jitter in every build.
+    let title_jitter = jitter;
     #[cfg(feature = "diagnostics")]
-    let (title_jitter, title_output, title_exposure) = (jitter, out, exposure);
+    let (title_output, title_exposure) = (out, exposure);
     if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
     }

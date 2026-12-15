@@ -24,6 +24,8 @@ use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 
 mod cardwait;
+#[cfg(test)]
+mod scratch_bench;
 mod ridge_prep;
 mod sweepfree;
 pub(crate) mod sendprep;
@@ -1095,6 +1097,10 @@ pub(crate) fn retire<T: 'static>(object: T) {
 
 /// Drops what waited for submissions up to `finished`.
 fn bury(finished: u64) {
+    bury_completed(finished, false);
+}
+
+fn bury_completed(finished: u64, on_relay: bool) {
     sweepfree::bury(finished);
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
@@ -1107,7 +1113,56 @@ fn bury(finished: u64) {
         *retired = keep;
         done
     };
-    drop_retired(done.into_iter().map(|(_, object)| object));
+    let objects = done.into_iter().map(|(_, object)| object);
+    if objects.len() == 0 {
+        return;
+    }
+    if !on_relay || crate::renderopt::release_held() || crate::cardmem::reclaiming() || crate::cardmem::mip_pressure() {
+        drop_retired(objects);
+        return;
+    }
+    // A scratch buffer rejected by the spare pool may still have raw SRV
+    // slots holding references (HostHeap::raw_at / release). Their final
+    // Release can block the relay in the driver for the next landing. Hand
+    // only those buffer-sized final releases to the bounded D3D12 reaper.
+    // Wrappers, pooled/shared references and all other objects drop here.
+    // The tags, copy-back, descriptor invalidation and SPARE return retain
+    // their ordering. The reaper releases overflow synchronously.
+    invalidate_target_views();
+    crate::renderopt::reap(objects.filter_map(|object| {
+        let resource = object.0.downcast::<ID3D12Resource>().ok()?;
+        // The COM count is a cost hint, never a lifetime or fence test.
+        // SAFETY: this box still owns a strong reference.
+        relay_buffer_candidate(references(&*resource), || unsafe { resource.GetDesc() }).then_some(*resource)
+    }));
+}
+
+fn relay_buffer_candidate(refs: u32, describe: impl FnOnce() -> D3D12_RESOURCE_DESC) -> bool {
+    if refs != 1 {
+        return false;
+    }
+    let desc = describe();
+    desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && matches!(desc.Width, SCRATCH_FIRST | SCRATCH_CHUNK)
+}
+
+#[test]
+fn relay_only_offloads_final_releases_of_scratch_sized_buffers() {
+    let buffer = |bytes| D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes,
+        ..Default::default()
+    };
+    for refs in [0, 2, 500] {
+        assert!(!relay_buffer_candidate(refs, || panic!("shared resources need no descriptor query")));
+    }
+    for size in [SCRATCH_FIRST, SCRATCH_CHUNK] {
+        assert!(relay_buffer_candidate(1, || buffer(size)));
+        assert!(!relay_buffer_candidate(1, || D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            ..buffer(size)
+        }));
+    }
+    assert!(!relay_buffer_candidate(1, || buffer(SCRATCH_CHUNK * 2)));
 }
 
 /// Called after the submission tags for these objects have completed.
@@ -1768,7 +1823,8 @@ pub(crate) const HITCH_DLSSFG: usize = 1;
 pub(crate) const HITCH_PREP: usize = 2;
 static PREP_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 pub(crate) fn prep_trace_enabled() -> bool {
-    *PREP_TRACE.get_or_init(|| std::env::var_os("LARP_PREP_TRACE").is_some())
+    cfg!(feature = "diagnostics")
+        && *PREP_TRACE.get_or_init(|| std::env::var_os("LARP_PREP_TRACE").is_some())
 }
 
 struct DeepTrace {
@@ -1823,6 +1879,9 @@ pub(crate) fn note_hitch_us(slot: usize, us: u64) {
 }
 
 fn hitch_threshold_us() -> u64 {
+    if !cfg!(feature = "diagnostics") {
+        return 0;
+    }
     static THRESH: OnceLock<u64> = OnceLock::new();
     *THRESH.get_or_init(|| {
         std::env::var("LARP_HITCH_MS")
@@ -1943,6 +2002,37 @@ pub(crate) fn offline_host() -> Result<&'static Host, &'static str> {
 /// The host GPU, created on first use. Optional hooks can probe this.
 pub(crate) fn host() -> Option<&'static Host> {
     host_for(HostUse::Gameplay).ok()
+}
+
+/// Opt in to compact local heaps only for the Ridge memory profile on
+/// native Windows NVIDIA adapters with 10–12 GiB. Never create a device
+/// (or permanently cache an early negative) from inside an allocator.
+pub(crate) fn ridge_compact_card() -> bool {
+    static COMPACT: OnceLock<bool> = OnceLock::new();
+    if let Some(&answer) = COMPACT.get() {
+        return answer;
+    }
+    let Some(Ok(host)) = HOST.get() else { return false };
+    *COMPACT.get_or_init(|| {
+        if !crate::cardmem::ridge_memory() || on_wine() { return false; }
+        // SAFETY: the initialized host owns the adapter for the session.
+        host.adapter.as_ref().and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_some_and(|d| compact_card(d.VendorId, d.DedicatedVideoMemory as u64))
+    })
+}
+
+fn compact_card(vendor: u32, dedicated: u64) -> bool {
+    vendor == 0x10de && (10 << 30..=12 << 30).contains(&dedicated)
+}
+
+#[test]
+fn compact_card_respects_dedicated_memory_and_vendor() {
+    assert!(compact_card(0x10de, 11944 << 20));
+    assert!(compact_card(0x10de, 12 << 30));
+    assert!(!compact_card(0x10de, 0));
+    assert!(!compact_card(0x10de, 8 << 30));
+    assert!(!compact_card(0x10de, 16 << 30));
+    assert!(!compact_card(0x1002, 12 << 30));
 }
 
 /// Called before starting title code, after the usual upscaler probes.
@@ -3520,6 +3610,8 @@ struct Chunk {
     /// In a GPU upload heap ([`SCRATCH_ON_CARD`]): the card may copy into it
     /// ([`fill_late`]); an upload heap's buffer may only be read.
     card: bool,
+    /// Dedicated overflow in ordinary UPLOAD memory. Never a GPU copy destination.
+    spill: bool,
 }
 
 // SAFETY: a D3D12 resource (free-threaded) and its persistent mapping,
@@ -3549,9 +3641,39 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 /// lists put a few constants or a rectangle's corners there, and every
 /// list that did took 4 MiB of the PC's memory for it.
 const SCRATCH_FIRST: u64 = 256 << 10;
-/// The most bytes of chunks kept while no list holds them (capped at 64 MiB
-/// so idle `Pool::Bind` scratch never bloats VRAM).
-const SPARE_MOST: u64 = 64 << 20;
+/// Idle scratch only. Even after a burst of one size there is room for
+/// 128 first chunks or 12 overflow chunks of the other size at normal load.
+const SPARE_FIRST_MAX: u64 = 80 << 20;
+const SPARE_FULL_MAX: u64 = 128 << 20;
+const SPARE_MOST: u64 = 160 << 20;
+const SPARE_NORMAL: u64 = 128 << 20;
+const SPARE_TIGHT: u64 = 64 << 20;
+const SPILL_MAX: u64 = 96 << 20;
+static SPARE_EXTENDED: AtomicBool = AtomicBool::new(false);
+
+fn scratch_limit() -> u64 {
+    if scratch_pressure() {
+        SPARE_TIGHT
+    } else if SPARE_EXTENDED.load(Ordering::Relaxed) {
+        SPARE_MOST
+    } else {
+        SPARE_NORMAL
+    }
+}
+
+fn scratch_extended(was: bool, headroom: u64) -> bool {
+    headroom >= if was { 450 << 20 } else { 640 << 20 }
+}
+
+fn scratch_caps(limit: u64) -> (u64, u64) {
+    match limit {
+        0 => (0, 0),
+        SPILL_MAX => (48 << 20, 80 << 20),
+        SPARE_TIGHT => (40 << 20, 48 << 20),
+        SPARE_NORMAL => (SPARE_FIRST_MAX, 96 << 20),
+        _ => (SPARE_FIRST_MAX, SPARE_FULL_MAX),
+    }
+}
 
 /// Initial slab size for `HostList::card_constants` (`256 KiB`), avoiding a
 /// permanent 1 MiB per-list allocation for lists with a few constant copies.
@@ -3752,22 +3874,30 @@ fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     host.upload_buffer(Pool::Bind, size)
 }
 
-/// The two sizes handed out by HostList::scratch_at share one byte limit.
+/// Foreground misses (first, full), then successful background allocations
+/// (first, full). Pool hits are already counted in ALIVE[5].
+pub(crate) static SCRATCH_MISS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn scratch_pressure() -> bool {
+    crate::cardmem::reclaiming() || crate::cardmem::pressure_level() >= 2
+}
+
 /// Keep the most recently returned chunk of each size at the end of its stack.
 struct Spare<T> {
     first: Vec<T>,
     full: Vec<T>,
     bytes: u64,
+    requested: [Option<u64>; 2],
 }
 
 impl<T> Spare<T> {
     fn new() -> Self {
-        // Reserve just the slots, before taking the pool lock. Even when all
-        // 128 MiB is one size, returning a chunk never has to grow a stack.
+        // Never grow a stack while returning a chunk under the lock.
         Spare {
-            first: Vec::with_capacity((SPARE_MOST / SCRATCH_FIRST) as usize),
-            full: Vec::with_capacity((SPARE_MOST / SCRATCH_CHUNK) as usize),
+            first: Vec::with_capacity((SPARE_FIRST_MAX / SCRATCH_FIRST) as usize),
+            full: Vec::with_capacity((SPARE_FULL_MAX / SCRATCH_CHUNK) as usize),
             bytes: 0,
+            requested: [None; 2],
         }
     }
 
@@ -3781,13 +3911,48 @@ impl<T> Spare<T> {
         Some(chunk)
     }
 
+    fn room(&self, size: u64, limit: u64) -> bool {
+        let (small_max, large_max) = scratch_caps(limit);
+        let fits = match size {
+            SCRATCH_FIRST => (self.first.len() as u64) < (small_max / SCRATCH_FIRST),
+            SCRATCH_CHUNK => (self.full.len() as u64) < (large_max / SCRATCH_CHUNK),
+            _ => false,
+        };
+        fits && self.bytes + size <= limit
+    }
+
+    fn low(&self, size: u64) -> bool {
+        (if size == SCRATCH_FIRST { self.first.len() < 8 } else { self.full.is_empty() })
+            && self.room(size, scratch_limit())
+    }
+
+    /// One bounded request per class and frame. Once refilled, a warm pool
+    /// needs neither a wakeup nor a budget query.
+    fn request(&mut self, size: u64, frame: u64) -> bool {
+        let i = usize::from(size == SCRATCH_CHUNK);
+        if self.requested[i] == Some(frame) || !self.low(size) {
+            return false;
+        }
+        self.requested[i] = Some(frame);
+        true
+    }
+
     /// Admit chunks in return order. Leave the rest in the caller's vector
     /// so their resources can be freed after unlocking the pool.
-    fn give(&mut self, chunks: &mut Vec<(T, u64)>) {
+    fn give(&mut self, chunks: &mut Vec<(T, u64)>, limit: u64) {
+        let (small_max, large_max) = scratch_caps(limit);
+        let mut first = self.first.len() as u64;
+        let mut full = self.full.len() as u64;
         let kept = chunks.extract_if(.., |&mut (_, size)| {
-            if !matches!(size, SCRATCH_FIRST | SCRATCH_CHUNK) || size > SPARE_MOST - self.bytes {
+            let count = match size {
+                SCRATCH_FIRST if first < small_max / SCRATCH_FIRST => &mut first,
+                SCRATCH_CHUNK if full < large_max / SCRATCH_CHUNK => &mut full,
+                _ => return false,
+            };
+            if self.bytes + size > limit {
                 return false;
             }
+            *count += 1;
             self.bytes += size;
             true
         });
@@ -3799,27 +3964,97 @@ impl<T> Spare<T> {
             }
         }
     }
+
+    /// Retire at most one excess chunk per return instead of performing
+    /// a large synchronous purge on the thread resetting the list.
+    fn shrink(&mut self, limit: u64) -> Option<(T, u64)> {
+        let (small_max, large_max) = scratch_caps(limit);
+        let size = if self.full.len() as u64 > large_max / SCRATCH_CHUNK {
+            SCRATCH_CHUNK
+        } else if self.first.len() as u64 > small_max / SCRATCH_FIRST {
+            SCRATCH_FIRST
+        } else if self.bytes > limit {
+            SCRATCH_CHUNK
+        } else {
+            return None;
+        };
+        self.take(size).map(|c| (c, size))
+    }
 }
 
 /// Scratch chunks no list holds.
 static SPARE: std::sync::LazyLock<Mutex<Spare<Chunk>>> =
     std::sync::LazyLock::new(|| Mutex::new(Spare::new()));
 
+// Pressure may persist for hundreds of frames. Keep the overflow out of
+// GPU_UPLOAD instead of recreating and destroying it at every list reset.
+static SPILL: OnceLock<Mutex<Spare<Chunk>>> = OnceLock::new();
+static SPILL_MADE: AtomicU64 = AtomicU64::new(0);
+static SPILL_HITS: AtomicU64 = AtomicU64::new(0);
+
+fn spill_limit(pressure: bool, critical: bool) -> u64 {
+    if pressure && !critical { SPILL_MAX } else { 0 }
+}
+
+// LOW_RAM stops new allocations. Existing upload buffers are still
+// reusable until the upload arena itself has to relinquish its last spare.
+fn spill_reusable() -> bool {
+    spill_limit(scratch_pressure(), crate::heaps::critical_upload_pressure()) != 0
+}
+
+fn trim_spill() {
+    let Some(pool) = SPILL.get() else { return };
+    if spill_reusable() { return; }
+    // Drop at most one idle system buffer per frame, outside the pool lock.
+    let chunk = pool.lock().unwrap_or_else(|e| e.into_inner()).shrink(0);
+    if let Some((_, size)) = chunk {
+        ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+        ALIVE[2].fetch_sub(size, Ordering::Relaxed);
+        ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+        ALIVE[4].fetch_sub(size, Ordering::Relaxed);
+    }
+}
+
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
-    if let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
-    {
+    let (chunk, refill) = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let chunk = spare.take(size);
+        let refill = chunk.is_none() && !scratch_pressure() && spare.request(size, crate::frame::current());
+        (chunk, refill)
+    };
+    let spill = chunk.is_none() && spill_reusable() && host.card_mapped_supported();
+    let chunk = chunk.or_else(|| {
+        if !spill { return None; }
+        SPILL.get()?.lock().unwrap_or_else(|e| e.into_inner()).take(size)
+    });
+    if let Some(chunk) = chunk {
+        if spill { SPILL_HITS.fetch_add(1, Ordering::Relaxed); }
         ALIVE[3].fetch_sub(1, Ordering::Relaxed);
         ALIVE[4].fetch_sub(size, Ordering::Relaxed);
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
     }
-    let (buffer, data) = scratch_buffer(host, size)?;
+    SCRATCH_MISS[usize::from(size == SCRATCH_CHUNK)].fetch_add(1, Ordering::Relaxed);
+    SCRATCH_BUILDING.fetch_add(1, Ordering::Relaxed);
+    let made = make_chunk(host, size, spill && !crate::heaps::low_ram());
+    SCRATCH_BUILDING.fetch_sub(1, Ordering::Relaxed);
+    if refill && !spill && made.is_some() {
+        request_scratch(size);
+    }
+    made
+}
+
+fn make_chunk(host: &Host, size: u64, spill: bool) -> Option<Chunk> {
+    let overflow = spill.then(|| host.upload_buffer(Pool::Bind, size)).flatten();
+    let spill = overflow.is_some();
+    let (buffer, data) = overflow.or_else(|| scratch_buffer(host, size))?;
+    if spill { SPILL_MADE.fetch_add(size, Ordering::Relaxed); }
     name(&buffer, || "list scratch".into());
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     // SAFETY: as above; a plain query.
-    let card = unsafe {
+    let card = !spill && unsafe {
         let mut heap = D3D12_HEAP_PROPERTIES::default();
         buffer.GetHeapProperties(Some(&mut heap), None).is_ok() && heap.Type.0 == 5 // GPU_UPLOAD
     };
@@ -3830,27 +4065,92 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         data: data as usize,
         gpu,
         card,
+        spill,
     })
+}
+
+static SCRATCH_BUILDING: AtomicU32 = AtomicU32::new(0);
+
+/// One optional worker. A slow driver cannot accumulate an unbounded
+/// backlog, and list recording never waits for a refill.
+fn request_scratch(size: u64) {
+    static TX: OnceLock<Option<std::sync::mpsc::SyncSender<u64>>> = OnceLock::new();
+    if let Some(tx) = TX.get_or_init(|| {
+        let host = HOST.get()?.as_ref().ok()?;
+        if !host.card_mapped_supported() {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        std::thread::Builder::new().name("larp-scratch".into()).spawn(move || {
+            let mut chunks = Vec::with_capacity(1);
+            for size in rx {
+                let batch = if size == SCRATCH_FIRST { 8 } else { 1 };
+                let Some(f) = crate::cardmem::fresh_figures() else { continue };
+                let headroom = f.budget.saturating_sub(f.used);
+                let was = SPARE_EXTENDED.load(Ordering::Relaxed);
+                SPARE_EXTENDED.store(scratch_extended(was, headroom), Ordering::Relaxed);
+                if f.used.saturating_add(size * batch) > f.target() {
+                    continue;
+                }
+                for _ in 0..batch {
+                    // A reset may already have returned the missing chunks.
+                    // No driver calls or releases with the pool locked.
+                    if scratch_pressure() || SCRATCH_BUILDING.load(Ordering::Relaxed) != 0
+                        || !SPARE.lock().unwrap_or_else(|e| e.into_inner()).low(size)
+                    {
+                        break;
+                    }
+                    let Some(chunk) = make_chunk(host, size, false) else { break };
+                    SCRATCH_MISS[2 + usize::from(size == SCRATCH_CHUNK)].fetch_add(1, Ordering::Relaxed);
+                    chunks.push((chunk, size));
+                    give_chunks(&mut chunks);
+                }
+            }
+        }).ok()?;
+        Some(tx)
+    }) {
+        let _ = tx.try_send(size);
+    }
 }
 
 /// A list is done with `chunks` (it was reset after its submissions ran,
 /// or dropped): kept for the next list, or freed past [`SPARE_MOST`] and
 /// without the pool.
 fn give_chunks(chunks: &mut Vec<(Chunk, u64)>) {
+    if chunks.iter().any(|(chunk, _)| chunk.spill) {
+        let pool = SPILL.get_or_init(|| Mutex::new(Spare::new()));
+        let limit = spill_limit(scratch_pressure(), crate::heaps::critical_upload_pressure());
+        if chunks.iter().all(|(chunk, _)| chunk.spill) {
+            give_chunks_to(chunks, pool, &ALIVE, limit);
+            return;
+        }
+        let mut overflow = chunks.extract_if(.., |(chunk, _)| chunk.spill).collect();
+        give_chunks_to(&mut overflow, pool, &ALIVE, limit);
+    }
     if !chunks.is_empty() {
-        give_chunks_to(chunks, &SPARE, &ALIVE);
+        give_chunks_to(chunks, &SPARE, &ALIVE, scratch_limit());
     }
 }
 
-fn give_chunks_to<T>(chunks: &mut Vec<(T, u64)>, pool: &Mutex<Spare<T>>, alive: &[AtomicU64; 8]) {
-    {
+fn give_chunks_to<T>(chunks: &mut Vec<(T, u64)>, pool: &Mutex<Spare<T>>, alive: &[AtomicU64; 8], limit: u64) {
+    let retired = {
         let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
+        let retired = spare.shrink(limit);
+        if let Some((_, size)) = &retired {
+            alive[3].fetch_sub(1, Ordering::Relaxed);
+            alive[4].fetch_sub(*size, Ordering::Relaxed);
+        }
         let (count, bytes) = (chunks.len(), spare.bytes);
-        spare.give(chunks);
+        spare.give(chunks, limit);
         if chunks.len() != count {
             alive[3].fetch_add((count - chunks.len()) as u64, Ordering::Relaxed);
             alive[4].fetch_add(spare.bytes - bytes, Ordering::Relaxed);
         }
+        retired
+    };
+    if let Some((_, size)) = retired {
+        alive[1].fetch_sub(1, Ordering::Relaxed);
+        alive[2].fetch_sub(size, Ordering::Relaxed);
     }
     if !chunks.is_empty() {
         alive[1].fetch_sub(chunks.len() as u64, Ordering::Relaxed);
@@ -3875,10 +4175,10 @@ mod scratch_pool_tests {
     fn takes_the_last_returned_chunk_of_the_requested_size() {
         let mut pool = Spare::new();
         let mut chunks = vec![(1, SCRATCH_FIRST), (2, SCRATCH_CHUNK)];
-        pool.give(&mut chunks);
+        pool.give(&mut chunks, SPARE_MOST);
         assert!(chunks.is_empty());
         chunks.extend([(3, SCRATCH_FIRST), (4, SCRATCH_CHUNK)]);
-        pool.give(&mut chunks);
+        pool.give(&mut chunks, SPARE_MOST);
         assert!(chunks.is_empty());
         assert_eq!(pool.take(SCRATCH_FIRST), Some(3));
         assert_eq!(pool.take(SCRATCH_FIRST), Some(1));
@@ -3890,17 +4190,52 @@ mod scratch_pool_tests {
     }
 
     #[test]
-    fn both_sizes_share_the_limit_and_a_smaller_chunk_can_still_fit() {
+    fn mixed_burst_preserves_both_classes_and_reduces_misses_vs_64_mib() {
+        // Synthetic simultaneous demand, in both return orders. The original
+        // shared cap dropped all excess by arrival order.
+        for reverse in [false, true] {
+            let mut chunks = vec![(1, SCRATCH_FIRST); 116];
+            chunks.extend(vec![(2, SCRATCH_CHUNK); 25]);
+            if reverse { chunks.reverse(); }
+            let mut old = 0;
+            let old_misses = chunks.iter().filter(|&&(_, size)| {
+                if old + size > 64 << 20 { return true; }
+                old += size;
+                false
+            }).count();
+            let mut pool = Spare::new();
+            pool.give(&mut chunks, SPARE_MOST);
+            assert!(chunks.is_empty());
+            assert_eq!(pool.bytes, 129 << 20);
+            let misses = (0..116).filter(|_| pool.take(SCRATCH_FIRST).is_none()).count()
+                + (0..25).filter(|_| pool.take(SCRATCH_CHUNK).is_none()).count();
+            assert_eq!(misses, 0);
+            assert_eq!(old_misses, if reverse { 125 } else { 17 });
+            println!("scratch burst reverse={reverse}: 64 MiB misses={old_misses}, adaptive misses={misses}");
+        }
+    }
+
+    #[test]
+    fn bounded_refill_and_pressure_hysteresis() {
         let mut pool = Spare::new();
-        let count = ((SPARE_MOST - SCRATCH_FIRST) / SCRATCH_FIRST) as usize;
-        pool.give(&mut vec![(0, SCRATCH_FIRST); count]);
-        let mut chunks = vec![(1, SCRATCH_CHUNK), (2, SCRATCH_FIRST), (3, SCRATCH_FIRST)];
-        pool.give(&mut chunks);
-        assert_eq!(chunks, [(1, SCRATCH_CHUNK), (3, SCRATCH_FIRST)]);
+        assert!(pool.request(SCRATCH_FIRST, 10));
+        assert!(!pool.request(SCRATCH_FIRST, 10));
+        assert!(pool.request(SCRATCH_CHUNK, 10));
+        pool.give(&mut vec![(1, SCRATCH_FIRST); 8], SPARE_NORMAL);
+        assert!(!pool.request(SCRATCH_FIRST, 11));
+        assert!(scratch_extended(false, 640 << 20));
+        assert!(scratch_extended(true, 500 << 20));
+        assert!(!scratch_extended(false, 500 << 20));
+        assert!(!scratch_extended(true, 449 << 20));
+        pool.give(&mut vec![(1, SCRATCH_FIRST); 400], SPARE_MOST);
+        pool.give(&mut vec![(2, SCRATCH_CHUNK); 40], SPARE_MOST);
         assert_eq!(pool.bytes, SPARE_MOST);
-        assert_eq!(pool.take(SCRATCH_CHUNK), None);
-        assert_eq!(pool.take(SCRATCH_FIRST), Some(2));
-        assert_eq!(pool.bytes, SPARE_MOST - SCRATCH_FIRST);
+        assert_eq!(pool.first.len(), 320);
+        while pool.shrink(SPARE_NORMAL).is_some() {}
+        assert_eq!(pool.bytes, SPARE_NORMAL);
+        while pool.shrink(SPARE_TIGHT).is_some() {}
+        assert!(pool.bytes <= SPARE_TIGHT);
+        assert!(!pool.first.is_empty() && !pool.full.is_empty());
     }
 
     #[test]
@@ -3912,7 +4247,7 @@ mod scratch_pool_tests {
             alive[1].fetch_add(1, Ordering::Relaxed);
             alive[2].fetch_add(bytes, Ordering::Relaxed);
         }
-        give_chunks_to(&mut chunks, &pool, &alive);
+        give_chunks_to(&mut chunks, &pool, &alive, SPARE_MOST);
         assert!(chunks.is_empty());
         assert_eq!(alive[1].load(Ordering::Relaxed), 1);
         assert_eq!(alive[2].load(Ordering::Relaxed), SCRATCH_FIRST);
@@ -3926,29 +4261,29 @@ mod scratch_pool_tests {
     fn successive_resets_reuse_slots_and_count_only_admitted_chunks() {
         let pool = Mutex::new(Spare::new());
         let alive = [const { AtomicU64::new(0) }; 8];
-        let full = SPARE_MOST / SCRATCH_CHUNK;
+        let full = SPARE_FULL_MAX / SCRATCH_CHUNK;
         let mut chunks = Vec::with_capacity(4);
         let slots = chunks.as_ptr();
-        alive[1].store(full + 2, Ordering::Relaxed);
-        alive[2].store(SPARE_MOST + 2 * SCRATCH_FIRST, Ordering::Relaxed);
-        for n in 0..full - 1 {
+        alive[1].store(full + 3, Ordering::Relaxed);
+        alive[2].store(SPARE_FULL_MAX + SCRATCH_CHUNK + 2 * SCRATCH_FIRST, Ordering::Relaxed);
+        for n in 0..full {
             chunks.push((n, SCRATCH_CHUNK));
-            give_chunks_to(&mut chunks, &pool, &alive);
+            give_chunks_to(&mut chunks, &pool, &alive, SPARE_MOST);
             assert!(chunks.is_empty());
             assert_eq!(chunks.as_ptr(), slots);
         }
-        // A small return rules out the next full chunk, but leaves space for another small one.
+        // The full class is saturated, but both small returns still fit.
         chunks.extend([(full, SCRATCH_FIRST), (full + 1, SCRATCH_CHUNK), (full + 2, SCRATCH_FIRST)]);
-        give_chunks_to(&mut chunks, &pool, &alive);
+        give_chunks_to(&mut chunks, &pool, &alive, SPARE_MOST);
         assert!(chunks.is_empty());
         assert_eq!(chunks.as_ptr(), slots);
-        let kept = SPARE_MOST - SCRATCH_CHUNK + 2 * SCRATCH_FIRST;
-        for (i, expected) in [(1, full + 1), (2, kept), (3, full + 1), (4, kept)] {
+        let kept = SPARE_FULL_MAX + 2 * SCRATCH_FIRST;
+        for (i, expected) in [(1, full + 2), (2, kept), (3, full + 2), (4, kept)] {
             assert_eq!(alive[i].load(Ordering::Relaxed), expected);
         }
         let mut spare = pool.lock().unwrap();
         assert_eq!(spare.bytes, kept);
-        assert_eq!(spare.take(SCRATCH_CHUNK), Some(full - 2));
+        assert_eq!(spare.take(SCRATCH_CHUNK), Some(full - 1));
         assert_eq!(spare.take(SCRATCH_FIRST), Some(full + 2));
         assert_eq!(spare.take(SCRATCH_FIRST), Some(full));
     }
@@ -3969,25 +4304,25 @@ mod scratch_pool_tests {
 
         let pool = Arc::new(Mutex::new(Spare::new()));
         let alive = [const { AtomicU64::new(0) }; 8];
-        let full = SPARE_MOST / SCRATCH_CHUNK;
+        let full = SPARE_FULL_MAX / SCRATCH_CHUNK;
         let mut chunks: Vec<_> = (0..=full).map(|_| (Probe(Arc::downgrade(&pool)), SCRATCH_CHUNK)).collect();
         alive[1].store(full + 1, Ordering::Relaxed);
-        alive[2].store(SPARE_MOST + SCRATCH_CHUNK, Ordering::Relaxed);
+        alive[2].store(SPARE_FULL_MAX + SCRATCH_CHUNK, Ordering::Relaxed);
         let mut first = vec![chunks.pop().unwrap()];
-        give_chunks_to(&mut first, &pool, &alive);
+        give_chunks_to(&mut first, &pool, &alive, SPARE_MOST);
         assert!(first.is_empty());
         assert_eq!(alive[4].load(Ordering::Relaxed), SCRATCH_CHUNK);
-        give_chunks_to(&mut chunks, &pool, &alive);
+        give_chunks_to(&mut chunks, &pool, &alive, SPARE_MOST);
         assert_eq!(chunks.capacity(), 0);
         let mut small = Vec::with_capacity(4);
         small.push((Probe(Arc::downgrade(&pool)), SCRATCH_FIRST));
         alive[1].fetch_add(1, Ordering::Relaxed);
         alive[2].fetch_add(SCRATCH_FIRST, Ordering::Relaxed);
-        give_chunks_to(&mut small, &pool, &alive);
+        give_chunks_to(&mut small, &pool, &alive, SPARE_MOST);
         assert!(small.is_empty());
         assert_eq!(small.capacity(), 4);
-        assert_eq!(Arc::weak_count(&pool), full as usize);
-        for (i, expected) in [(1, full), (2, SPARE_MOST), (3, full), (4, SPARE_MOST)] {
+        assert_eq!(Arc::weak_count(&pool), full as usize + 1);
+        for (i, expected) in [(1, full + 1), (2, SPARE_FULL_MAX + SCRATCH_FIRST), (3, full + 1), (4, SPARE_FULL_MAX + SCRATCH_FIRST)] {
             assert_eq!(alive[i].load(Ordering::Relaxed), expected);
         }
     }
@@ -7441,12 +7776,15 @@ fn relay_hand_back(back: &[Declared]) {
 }
 
 /// For the frame-rate line, with [`late`]: what the line of flights did
-/// per frame since the last one.
-fn late_line(frames: f64) {
+/// per frame since the last one. Return interval totals for WHY_MOST
+/// (list capacity or low card results), plus the two reset high-water marks.
+/// Read each counter once, with the same boundaries as the detailed reports.
+fn late_line(frames: f64) -> [u64; 4] {
     if !late() {
-        return;
+        return [0; 4];
     }
-    let s: Vec<f64> = LATE_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let counts = LATE_STATS.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
+    let s = counts.map(|n| n as f64 / frames);
     tracing::debug!(
         "submissions sent ahead per frame: {:.1} in {:.1} settles, {:.1} ms waiting for the card in them; \
          settled for: a synchronous submission or present {:.1}, a wait for a memory value {:.1}, \
@@ -7470,9 +7808,9 @@ fn late_line(frames: f64) {
         s[13],
         s[14],
     );
+    let [most, longest_us] = LAND_STATS.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
     {
-        let most = LAND_STATS[0].swap(0, Ordering::Relaxed);
-        let longest = LAND_STATS[1].swap(0, Ordering::Relaxed) as f64 / 1000.0;
+        let longest = longest_us as f64 / 1000.0;
         let r = crate::queue::release_waited().map(|us| us as f64 / 1000.0 / frames);
         tracing::debug!(
             "landed lists: at most {most} waiting at once for their reset, {longest:.2} ms the longest from a landing to its reset; \
@@ -7485,8 +7823,9 @@ fn late_line(frames: f64) {
             r[4],
         );
     }
+    let waited = LATE_WAITED.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
     {
-        let w: Vec<f64> = LATE_WAITED.iter().map(|w| w.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames).collect();
+        let w = waited.map(|us| us as f64 / 1000.0 / frames);
         if flow_on() {
             tracing::info!("flow_wait sync={:.3} value={:.3} stale={:.3} read={:.3} step={:.3} capacity={:.3} fence={:.3}",
                 w[WHY_SYNC], w[WHY_VALUE], w[WHY_STALE], w[WHY_READ], w[WHY_RUN], w[WHY_MOST], w[WHY_FENCE]);
@@ -7717,6 +8056,7 @@ fn late_line(frames: f64) {
             bytes / (1 << 20) as f64
         );
     }
+    [counts[WHY_MOST], waited[WHY_MOST], most, longest_us]
 }
 
 /// Appends `range` to the slot for `key` in `out`, creating the slot via
@@ -10741,7 +11081,7 @@ impl Host {
         // title memory, a fence, a value or the count of lists in the air,
         // all set above; the card's budget figures are read, not waited on).
         if last > 0 {
-            bury(last);
+            bury_completed(last, true);
         }
         RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
@@ -11676,7 +12016,7 @@ impl Host {
         note_hitch_us(HITCH_PRE_PREP, (started - locked).as_micros() as u64);
         // Opt-in wall-clock breakdown of slow submissions. These intervals
         // may include waits and OS descheduling, so they are not CPU times.
-        let prep_trace = *PREP_TRACE.get_or_init(|| std::env::var_os("LARP_PREP_TRACE").is_some());
+        let prep_trace = prep_trace_enabled();
         let mut prep_mark = prep_trace.then_some(started);
         let mut prep_parts = [0u64; 5];
         let ridge_prep = crate::ridge::enabled();
@@ -13352,8 +13692,7 @@ impl HostList {
     }
 
     /// The list's last use of `copy` ([`HostList::uses`]), if it has one:
-    /// for the diagnostics that read a texture inside the list.
-    #[cfg(feature = "diagnostics")]
+    /// RR also checks this before reading its guide textures in gameplay.
     pub(crate) fn last_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> Option<u32> {
         let named = self.named.lock().unwrap_or_else(|e| e.into_inner());
         named.get(&(std::sync::Arc::as_ptr(copy) as usize)).map(|n| n.last).filter(|&last| last != 0)
@@ -16037,6 +16376,7 @@ fn hitch_copy_samples_straddle_the_second_counter_reset() {
 struct Meter {
     since: std::time::Instant,
     frames: u32,
+    scratch_previous: [u64; 9],
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
     drawn: u64,
@@ -16054,11 +16394,19 @@ struct Meter {
 }
 
 impl Meter {
+    fn scratch_totals() -> [u64; 9] {
+        let [made, bytes] = SCRATCH_ON_CARD.each_ref().map(|v| v.load(Ordering::Relaxed));
+        let [small, large, bg_small, bg_large] = SCRATCH_MISS.each_ref().map(|v| v.load(Ordering::Relaxed));
+        [made, bytes, ALIVE[5].load(Ordering::Relaxed), small, large, bg_small, bg_large,
+            SPILL_MADE.load(Ordering::Relaxed), SPILL_HITS.load(Ordering::Relaxed)]
+    }
+
     fn new() -> Self {
         let now = std::time::Instant::now();
         Meter {
             since: now,
             frames: 0,
+            scratch_previous: Self::scratch_totals(),
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
@@ -16201,6 +16549,7 @@ impl Meter {
         }
         self.plots.frame();
         crate::list::thin_frame(now);
+        trim_spill();
         crate::overlay::perf::frame();
         crate::cardzones::frame();
         let elapsed = self.since.elapsed();
@@ -16215,7 +16564,8 @@ impl Meter {
         crate::ridge::report(self.frames as u32,draws);
         // The meter already takes these timestamps. No GPU queries or per-draw probes.
         static LIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *LIGHT.get_or_init(|| std::env::var("LARP_LIGHT_FRAMES").as_deref() == Ok("1")) {
+        let light = *LIGHT.get_or_init(|| std::env::var("LARP_LIGHT_FRAMES").as_deref() == Ok("1"));
+        if light {
             let start = self.intervals.len().saturating_sub(self.frames as usize);
             crate::draw::mesh_t3::report();
             crate::texevents::upload_stats::report();
@@ -16323,7 +16673,44 @@ impl Meter {
                 r[7],
             );
         }
-        late_line(frames);
+        let [most_waits, most_us, reset_peak, reset_max_us] = late_line(frames);
+        if light {
+            // Cumulative counters are shared with memory reports. Keep our own
+            // baseline. Live/free counts and bytes are instantaneous gauges.
+            let now = Self::scratch_totals();
+            let previous = std::mem::replace(&mut self.scratch_previous, now);
+            let [made, bytes, reuse, miss_small, miss_large, bg_small, bg_large, spill_bytes, spill_hits] =
+                std::array::from_fn(|i| now[i].wrapping_sub(previous[i]));
+            let spill_free = SPILL.get().map_or(0, |p| p.lock().unwrap_or_else(|e| e.into_inner()).bytes);
+            let cap_mb = scratch_limit() >> 20;
+            let ram_low = crate::heaps::low_ram();
+            let upload_critical = crate::heaps::critical_upload_pressure();
+            let figures = crate::cardmem::figures();
+            let headroom_mb = figures.map_or(i64::MAX, |f| (f.budget as i64 - f.used as i64) >> 20);
+            // The 900-frame report can miss an entire streaming burst.
+            // Sample the existing allocator counters alongside the frame log.
+            let memory = crate::hostmem::now();
+            let local = crate::hostmem::Place::Card as usize;
+            let pool_mb = |p: Pool| memory.pools[p as usize][local] >> 20;
+            tracing::info!(
+                used_mb = figures.map_or(0, |f| f.used >> 20),
+                budget_mb = figures.map_or(0, |f| f.budget >> 20),
+                geometry_mb = pool_mb(Pool::Geometry), streamed_mb = pool_mb(Pool::Streamed),
+                textures_mb = pool_mb(Pool::Textures), copies_mb = pool_mb(Pool::Copies),
+                bind_mb = pool_mb(Pool::Bind), rt_mb = pool_mb(Pool::RayTracing),
+                free_heap_mb = memory.free[local] >> 20, streamed_free_mb = memory.streamed_free >> 20,
+                "ridge_vram"
+            );
+            let [live, live_bytes, free, free_bytes] = [1usize, 2, 3, 4].map(|i| ALIVE[i].load(Ordering::Relaxed));
+            tracing::info!(
+                "ridge_scratch frames={frames:.0} gpu_new={made} gpu_new_bytes={bytes} reuse={reuse} \
+                 miss_256k={miss_small} miss_4m={miss_large} bg_256k={bg_small} bg_4m={bg_large} \
+                 live={live} live_bytes={live_bytes} free={free} free_bytes={free_bytes} \
+                 most_waits={most_waits} most_us={most_us} reset_peak={reset_peak} reset_max_us={reset_max_us} \
+                 cap_mb={cap_mb} headroom_mb={headroom_mb} spill_new_bytes={spill_bytes} spill_hits={spill_hits} spill_free={spill_free} \
+                 ram_low={ram_low} upload_critical={upload_critical}"
+            );
+        }
         #[cfg(feature = "diagnostics")]
         crate::queues::line(frames);
         #[cfg(feature = "diagnostics")]
@@ -19757,7 +20144,8 @@ mod removal_report_tests {
         assert_eq!(CARD_CONST_FULL, 1 << 20);
         assert!(CARD_CONST_SPARE_MOST <= 48 << 20);
         assert_eq!(CARD_CONST_SPARE_MOST, 32 << 20);
-        assert!(SPARE_MOST <= 96 << 20);
+        assert!(SPARE_TIGHT <= 64 << 20);
+        assert_eq!(SPARE_MOST, 160 << 20);
 
         let mut pool: CardConstPool<u32> = CardConstPool::new();
         assert_eq!(pool.bytes, 0);

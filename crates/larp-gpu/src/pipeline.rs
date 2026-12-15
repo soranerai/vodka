@@ -256,7 +256,7 @@ impl Translated {
 
 impl Shader {
     /// Diagnostics must never retranslate or reopen the cache on a draw thread.
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(test, feature = "diagnostics"))]
     pub(crate) fn probe_bytes(&self) -> (&[u8], Option<Arc<[u8]>>) {
         let bytes = self.translated.get().and_then(Option::as_ref)
             .and_then(|t| t.dxil.try_lock().ok()?.clone());

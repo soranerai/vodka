@@ -15,7 +15,8 @@ unsafe extern "system" {
 }
 fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_CPU_REPLAY").as_deref() == Ok("1"))
+    cfg!(feature = "diagnostics")
+        && *ON.get_or_init(|| std::env::var("LARP_CPU_REPLAY").as_deref() == Ok("1"))
 }
 #[derive(Default)]
 pub(super) struct Tape {
@@ -29,7 +30,7 @@ pub(super) struct Tape {
 }
 impl Tape {
     pub(super) fn begin(kind: u32) -> Option<Arc<Self>> {
-        if matches!(PHASE.load(Acquire), 0 | 3) {
+        if !cfg!(feature = "diagnostics") || matches!(PHASE.load(Acquire), 0 | 3) {
             return None;
         }
         let mut stop = held(&HOLD);

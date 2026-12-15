@@ -20,9 +20,23 @@ cargo test --locked -p larp-gpu -p larp-shader --features larp-shader/host --lib
 
 Для воспроизведения обеих версий DXIL и проверки всех 65 536 масок выполните `node profiles/ridge/tools/alpha-resolve.cjs` из корня репозитория. Нужны история Git с исходным профилем, DXC и собранный `target/ridge-tools/dxil.exe`. Проверка охватывает выбор сетки и байткод. Видимость мерцания и стоимость прохода проверяются в игре.
 
-- `play-ridge-clean.cmd` запускает основной профиль без трассировки Ridge.
-- `play-ridge.cmd` включает сбор статистики для сравнения. Обе команды сохраняют свободный выбор ядер и анизотропную фильтрацию 16×.
+- Для обычной игры в лаунчере выберите `vodka.exe`. Сборка без Cargo-функции `diagnostics` исключает захват F8, окна трассировки Ridge, запись CSV и Replay даже с переменными из прежнего `play-ridge.cmd`. Изменения освещения, теней и векторов движения RR работают в обеих сборках.
+- Для отладки выберите в лаунчере `vodka-diagnostics.exe` из той же папки. `play-ridge.cmd` включает замеры Ridge и выборочный Replay только в этой сборке. Для F8 без фоновой трассировки Ridge используйте `play-ridge-clean.cmd` с отладочной сборкой. Лаунчер запоминает выбор исполняемого файла. После измерений верните `vodka.exe`.
 - При обновлении с предыдущей Ridge сохраняется кэш шейдеров. Для новых комбинаций байткода и корневой сигнатуры драйвер может создать новые PSO.
+
+Для локальной диагностики соберите вторую оптимизированную версию отдельно. В примере первая команда сборки выше уже выполнена. Для проверки нужны Node.js и оба исполняемых файла.
+
+```powershell
+cargo build --locked --release -p larp --features diagnostics --target-dir target/ridge-diag
+Copy-Item target/ridge-diag/release/vodka.exe "$env:CARGO_TARGET_DIR\release\vodka-diagnostics.exe"
+node profiles/ridge/tools/check-builds.cjs "$env:CARGO_TARGET_DIR\release\vodka.exe" "$env:CARGO_TARGET_DIR\release\vodka-diagnostics.exe"
+```
+
+### Память в Ridge 6
+
+В игровом профиле `play-ridge-clean.cmd` включено раздельное размещение буферов копирования по источнику и размеру (`ASTRA_COPY_BINS=1`). Профиль оставляет выбор режима вывода лаунчеру и не задаёт `LARP_NATIVE_PRESENT`. В `play-ridge.cmd` параметры этих двух режимов отличаются.
+
+При `LARP_RIDGE_MEMORY=1` на NVIDIA с 10–12 ГиБ выделенной видеопамяти под Windows размер обычных локальных буферных куч по умолчанию составляет 64 МиБ. Для совместимых ресурсов включается совместное размещение на страницах, которые уже разделяет игра. Явные настройки размера куч и `LARP_ALIAS_SHARE` сохраняют приоритет. Строки `ridge_vram`, `ridge_scratch` и `local copy slabs` в журнале помогают проверить работу пулов без расширенной диагностики.
 
 ### Ridge 6. Прямые константы, Wave32 и отсечение в Mesh
 

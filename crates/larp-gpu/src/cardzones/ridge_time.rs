@@ -21,6 +21,9 @@ static WRITER: OnceLock<Option<mpsc::SyncSender<Batch>>> = OnceLock::new();
 static LOST: AtomicU64 = AtomicU64::new(0);
 
 fn start() -> Option<mpsc::SyncSender<Batch>> {
+    if !cfg!(feature = "diagnostics") {
+        return None;
+    }
     let path = std::env::var_os("LARP_RIDGE_REPORT").filter(|p| !p.is_empty())?;
     let (tx, rx) = mpsc::sync_channel(24);
     std::thread::Builder::new()

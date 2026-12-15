@@ -13,7 +13,8 @@ fn now() -> u64 {
 }
 fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_RIDGE_REPLAY").as_deref() == Ok("1"))
+    cfg!(feature = "diagnostics")
+        && *ON.get_or_init(|| std::env::var("LARP_RIDGE_REPLAY").as_deref() == Ok("1"))
 }
 #[derive(Clone, Copy, Debug)]
 struct Chunk {
@@ -34,8 +35,11 @@ pub(super) struct Capture {
 }
 impl Capture {
     pub(super) fn new() -> Option<Box<Self>> {
+        if !enabled() {
+            return None;
+        }
         let frame = FRAME.load(Relaxed);
-        (enabled() && frame % 120 == 60).then(|| {
+        (frame % 120 == 60).then(|| {
             Box::new(Self {
                 frame,
                 job: Mutex::new(Job::default()),

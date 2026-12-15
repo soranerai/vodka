@@ -166,7 +166,7 @@ fn index() -> Option<&'static Index> {
         .get_or_init(|| {
             let flag = |name| std::env::var(name).as_deref() == Ok("1");
             let enabled = flag("LARP_RIDGE_FINAL");
-            let trace = flag("LARP_RIDGE_TRACE");
+            let trace = crate::ridge::enabled();
             (enabled || trace).then(|| Index::build(PAIRS, enabled, trace))
         })
         .as_ref()
